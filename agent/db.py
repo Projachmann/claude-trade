@@ -157,6 +157,34 @@ MIGRATIONS: list[str] = [
     );
     CREATE INDEX orders_date ON orders (trade_date, portfolio);
     """,
+
+    # 3: daily screens and their candidates
+    """
+    CREATE TABLE screens (
+        id             INTEGER PRIMARY KEY,
+        trade_date     TEXT NOT NULL UNIQUE,    -- the completed session that was screened
+        created_at     TEXT NOT NULL,
+        data_as_of     TEXT NOT NULL,           -- close of that session (UTC): no data after this
+        seed           INTEGER NOT NULL,        -- random seed for the control group
+        universe_count INTEGER NOT NULL,
+        eligible_count INTEGER NOT NULL,
+        params         TEXT NOT NULL            -- JSON: the settings and rules used
+    );
+
+    CREATE TABLE screen_candidates (
+        screen_id            INTEGER NOT NULL REFERENCES screens (id),
+        symbol               TEXT NOT NULL,
+        candidate_group      TEXT NOT NULL CHECK (candidate_group IN ('screener', 'control', 'holding')),
+        rank                 INTEGER,           -- 1 = best; only for the 'screener' group
+        score                REAL,
+        last_close           REAL,
+        median_dollar_volume REAL,
+        momentum             REAL,
+        trend                REAL,
+        volume_ratio         REAL,
+        PRIMARY KEY (screen_id, symbol)
+    );
+    """,
 ]
 
 

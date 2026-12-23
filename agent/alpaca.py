@@ -193,7 +193,15 @@ class AlpacaClient:
                  adjustment: str = "all", feed: str = "sip") -> dict[str, list[dict]]:
         """Bars per symbol, all pages. On the free plan `end` must be at least 15 minutes ago for sip."""
         out: dict[str, list[dict]] = {}
+        for batch in self.iter_bars(symbols, start, end, timeframe=timeframe, adjustment=adjustment, feed=feed):
+            out.update(batch)
+        return out
+
+    def iter_bars(self, symbols: list[str], start, end, *, timeframe: str = "1Day",
+                  adjustment: str = "all", feed: str = "sip"):
+        """Like get_bars, but yields one batch of symbols at a time to keep memory small."""
         for batch in _chunks(sorted(set(symbols)), MAX_SYMBOLS_PER_REQUEST):
+            out: dict[str, list[dict]] = {}
             token = None
             while True:
                 body = self._data("/v2/stocks/bars", {
@@ -207,7 +215,7 @@ class AlpacaClient:
                 token = body.get("next_page_token")
                 if not token:
                     break
-        return out
+            yield out
 
     def get_latest_trades(self, symbols: list[str], feed: str = "iex") -> dict[str, dict]:
         out: dict[str, dict] = {}

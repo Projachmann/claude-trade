@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from datetime import timedelta
 
-from . import db, orders
+from . import db, market, orders, screener
 from .alpaca import AlpacaClient, AlpacaError, OrdersBlocked, make_client_order_id
 from .config import ConfigError, load_settings, stop_file_present
 from .lock import AlreadyRunning, run_lock
@@ -120,7 +121,32 @@ def cmd_order_status(settings, log, args) -> int:
     return 0
 
 
-COMMANDS = {"check": cmd_check, "account": cmd_account, "order": cmd_order, "order-status": cmd_order_status}
+def cmd_screen(settings, log, args) -> int:
+    """Screen the universe as of the last completed session and print the candidates."""
+    client = make_client(settings)
+    session = market.recent_complete_session(client, utc_now())
+    # Holdings: the real paper account for now; the simulated portfolios join in step 6.
+    holdings = [p["symbol"] for p in client.list_positions()]
+    conn = db.connect(settings.db_path)
+    started = time.monotonic()
+    screen_id = screener.run_screen(client, conn, settings.config, session, holdings)
+    row = conn.execute("SELECT * FROM screens WHERE id = ?", (screen_id,)).fetchone()
+    log.info("screen %d for %s (data as of %s): %d in universe, %d eligible, seed %d, %.0fs",
+             screen_id, row["trade_date"], row["data_as_of"], row["universe_count"], row["eligible_count"],
+             row["seed"], time.monotonic() - started)
+    print(f"\n{'group':9} {'rank':>4} {'symbol':7} {'score':>6} {'close':>9} {'$vol(M)':>8} "
+          f"{'mom':>7} {'trend':>7} {'vol x':>6}")
+    for c in screener.candidates(conn, screen_id):
+        def fmt(v, spec):
+            return format(v, spec) if v is not None else "-"
+        print(f"{c['candidate_group']:9} {fmt(c['rank'], '4d'):>4} {c['symbol']:7} {fmt(c['score'], '6.3f'):>6} "
+              f"{fmt(c['last_close'], '9.2f'):>9} {fmt(c['median_dollar_volume'] and c['median_dollar_volume'] / 1e6, '8.0f'):>8} "
+              f"{fmt(c['momentum'], '+7.1%'):>7} {fmt(c['trend'], '+7.1%'):>7} {fmt(c['volume_ratio'], '6.2f'):>6}")
+    return 0
+
+
+COMMANDS = {"check": cmd_check, "account": cmd_account, "order": cmd_order, "order-status": cmd_order_status,
+            "screen": cmd_screen}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -128,6 +154,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("check", help="validate config, guards and database")
     sub.add_parser("account", help="show paper account, clock and calendar (read-only)")
+    sub.add_parser("screen", help="screen all tickers down to the daily candidates (read-only)")
     p = sub.add_parser("order", help="send one small manual paper order")
     p.add_argument("symbol")
     p.add_argument("--side", choices=["buy", "sell"], default="buy")

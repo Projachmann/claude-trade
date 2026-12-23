@@ -160,6 +160,10 @@ def validate_config(config: dict) -> None:
     _require(config, "screener", "volume_lookback_days", int, 5, 250)
     candidates = _require(config, "screener", "candidates", int, 1, 100)
     _require(config, "screener", "control_count", int, 0, candidates)
+    _require(config, "screener", "history_calendar_days", int, 300, 2000)
+    excluded = _require(config, "screener", "exclude_symbols", list)
+    if not all(isinstance(s, str) for s in excluded):
+        raise ConfigError("[screener] exclude_symbols must be a list of symbols")
 
     horizons = _require(config, "predictions", "horizons", list)
     tradable = _require(config, "predictions", "tradable_horizons", list)

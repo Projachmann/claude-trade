@@ -18,6 +18,9 @@ min_median_dollar_volume = 5_000_000
 volume_lookback_days = 20
 candidates = 20                # total names sent to Claude, controls included
 control_count = 3              # random liquid tickers, part of the 20
+history_calendar_days = 400    # bars fetched per screen (enough for a 200-day average)
+# Leveraged/inverse funds the name rules in screener.py miss. Add symbols here.
+exclude_symbols = []
 
 [predictions]
 # Every horizon is predicted once per trading day (changed 2026-12-23, see CLAUDE.md).
