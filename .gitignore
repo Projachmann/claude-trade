@@ -1,0 +1,16 @@
+# Secrets
+.env
+
+# Runtime state: database, logs, run lock, and the STOP switch (local to each machine)
+data/
+logs/
+*.db
+*.db-*
+*.lock
+STOP
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/

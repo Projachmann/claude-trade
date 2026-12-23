@@ -1,0 +1,162 @@
+"""SQLite schema and access.
+
+The schema grows through numbered migrations; each build step adds its own.
+PRAGMA user_version records which migrations have run, so migrate() is safe to
+call on every start.
+
+Hard rule 4: predictions are append-only. Triggers make the database itself
+refuse UPDATE and DELETE on the prediction tables. A correction is a new row.
+"""
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+APPEND_ONLY_TABLES = ("predictions", "prediction_refs", "prediction_outcomes")
+
+
+def _append_only_triggers(table: str) -> str:
+    return f"""
+    CREATE TRIGGER {table}_no_update BEFORE UPDATE ON {table}
+    BEGIN SELECT RAISE(ABORT, '{table} is append-only: add a correction row instead'); END;
+    CREATE TRIGGER {table}_no_delete BEFORE DELETE ON {table}
+    BEGIN SELECT RAISE(ABORT, '{table} is append-only: add a correction row instead'); END;
+    """
+
+
+# All timestamps are ISO 8601 UTC text ("...Z"). Dates are New York trading dates (YYYY-MM-DD).
+MIGRATIONS: list[str] = [
+    # 1: job log, assets, prices, Claude runs, predictions
+    """
+    CREATE TABLE job_runs (
+        id          INTEGER PRIMARY KEY,
+        job         TEXT NOT NULL,              -- e.g. 'after_close', 'send_orders'
+        run_key     TEXT NOT NULL,              -- usually the trading date
+        started_at  TEXT NOT NULL,
+        finished_at TEXT,
+        status      TEXT NOT NULL CHECK (status IN ('running', 'ok', 'skipped', 'failed')),
+        message     TEXT
+    );
+    CREATE INDEX job_runs_job_key ON job_runs (job, run_key);
+
+    CREATE TABLE assets (
+        symbol       TEXT PRIMARY KEY,
+        name         TEXT,
+        exchange     TEXT,
+        asset_class  TEXT,
+        status       TEXT,
+        tradable     INTEGER NOT NULL,
+        fractionable INTEGER NOT NULL,
+        updated_at   TEXT NOT NULL
+    );
+
+    CREATE TABLE daily_bars (
+        symbol     TEXT NOT NULL,
+        date       TEXT NOT NULL,
+        adjustment TEXT NOT NULL,              -- 'raw' or 'all' (split + dividend adjusted)
+        open       REAL,
+        high       REAL,
+        low        REAL,
+        close      REAL NOT NULL CHECK (close > 0),
+        volume     REAL,
+        vwap       REAL,
+        fetched_at TEXT NOT NULL,
+        PRIMARY KEY (symbol, date, adjustment)
+    );
+
+    CREATE TABLE claude_runs (
+        id              INTEGER PRIMARY KEY,
+        created_at      TEXT NOT NULL,
+        trading_date    TEXT NOT NULL,
+        purpose         TEXT NOT NULL CHECK (purpose IN ('daily', 'review')),
+        attempt         INTEGER NOT NULL DEFAULT 1,
+        model           TEXT NOT NULL,
+        prompt_version  TEXT NOT NULL,
+        lessons_version TEXT NOT NULL,
+        data_as_of      TEXT NOT NULL,          -- newest data the prompt was allowed to use
+        status          TEXT NOT NULL CHECK (status IN ('ok', 'invalid', 'usage_limit', 'timeout', 'error')),
+        exit_code       INTEGER,
+        duration_s      REAL,
+        input_tokens    INTEGER,
+        output_tokens   INTEGER,
+        error           TEXT,
+        raw_output      TEXT
+    );
+
+    CREATE TABLE predictions (
+        id              INTEGER PRIMARY KEY,
+        created_at      TEXT NOT NULL,
+        data_as_of      TEXT NOT NULL,          -- rule 5: inputs were available at this time
+        claude_run_id   INTEGER REFERENCES claude_runs (id),
+        symbol          TEXT NOT NULL,
+        horizon         TEXT NOT NULL CHECK (horizon IN ('1d', '1w', '1m', '1y', '5y', '10y')),
+        horizon_days    INTEGER NOT NULL CHECK (horizon_days > 0),
+        prob_raw        REAL NOT NULL CHECK (prob_raw BETWEEN 0 AND 1),       -- portfolio C
+        prob_adjusted   REAL NOT NULL CHECK (prob_adjusted BETWEEN 0 AND 1),  -- portfolio D
+        reasoning       TEXT NOT NULL,
+        main_risk       TEXT NOT NULL,
+        sources         TEXT NOT NULL DEFAULT '[]',  -- JSON list
+        candidate_group TEXT NOT NULL CHECK (candidate_group IN ('screener', 'control', 'holding')),
+        model           TEXT NOT NULL,
+        prompt_version  TEXT NOT NULL,
+        lessons_version TEXT NOT NULL,
+        due_date        TEXT NOT NULL,
+        UNIQUE (claude_run_id, symbol, horizon)
+    );
+    CREATE INDEX predictions_due ON predictions (due_date);
+
+    -- The reference price is the first price AFTER the prediction, so it is
+    -- recorded later, in its own append-only table. Latest row per prediction wins.
+    CREATE TABLE prediction_refs (
+        id            INTEGER PRIMARY KEY,
+        prediction_id INTEGER NOT NULL REFERENCES predictions (id),
+        recorded_at   TEXT NOT NULL,
+        ref_time      TEXT NOT NULL,
+        symbol_price  REAL NOT NULL CHECK (symbol_price > 0),
+        spy_price     REAL NOT NULL CHECK (spy_price > 0),
+        note          TEXT
+    );
+    CREATE INDEX prediction_refs_pid ON prediction_refs (prediction_id);
+
+    CREATE TABLE prediction_outcomes (
+        id            INTEGER PRIMARY KEY,
+        prediction_id INTEGER NOT NULL REFERENCES predictions (id),
+        resolved_at   TEXT NOT NULL,
+        status        TEXT NOT NULL CHECK (status IN
+                          ('resolved', 'delisted', 'merged', 'ticker_changed', 'void')),
+        symbol_return REAL,
+        spy_return    REAL,
+        beat          INTEGER CHECK (beat IN (0, 1)),   -- NULL only when void
+        note          TEXT,
+        CHECK (status = 'void' OR beat IS NOT NULL)
+    );
+    CREATE INDEX prediction_outcomes_pid ON prediction_outcomes (prediction_id);
+    """
+    + "".join(_append_only_triggers(t) for t in APPEND_ONLY_TABLES),
+]
+
+
+def connect(path: Path | str) -> sqlite3.Connection:
+    """Open the database (creating its folder) and bring the schema up to date."""
+    if str(path) != ":memory:":
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    if str(path) != ":memory:":
+        conn.execute("PRAGMA journal_mode = WAL")
+    migrate(conn)
+    return conn
+
+
+def schema_version(conn: sqlite3.Connection) -> int:
+    return conn.execute("PRAGMA user_version").fetchone()[0]
+
+
+def migrate(conn: sqlite3.Connection) -> int:
+    """Run any migrations that have not run yet. Returns the new version."""
+    version = schema_version(conn)
+    for number, script in enumerate(MIGRATIONS[version:], start=version + 1):
+        # executescript commits first; wrap the migration and its version bump in one transaction.
+        conn.executescript(f"BEGIN;\n{script}\nPRAGMA user_version = {number};\nCOMMIT;")
+    return schema_version(conn)

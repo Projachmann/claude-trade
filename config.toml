@@ -1,0 +1,41 @@
+# Settings for the trading agent. Secrets do NOT go here: they live in .env.
+# There is deliberately no setting for the trading URL. Paper trading is hardcoded.
+
+[general]
+start_balance = 100.0          # USD of fake money, same for every portfolio
+market_timezone = "America/New_York"
+db_path = "data/agent.db"
+log_dir = "logs"
+
+[claude]
+model = "claude-opus-5-6"
+timeout_seconds = 1200         # one daily run may search the web for a while
+max_retries = 1                # retry at most once, then skip the day
+
+[screener]
+min_price = 5.0
+min_median_dollar_volume = 5_000_000
+volume_lookback_days = 20
+candidates = 20                # total names sent to Claude, controls included
+control_count = 3              # random liquid tickers, part of the 20
+
+[predictions]
+# Every horizon is predicted once per trading day (changed 2026-12-23, see CLAUDE.md).
+horizons = ["1d", "1w", "1m", "1y", "5y", "10y"]
+tradable_horizons = ["1w", "1m"]
+
+[risk]
+max_positions = 5
+max_position_pct = 0.20        # of equity, when buying
+min_order_usd = 1.0
+max_new_positions_per_day = 3
+buy_threshold = 0.58           # calibrated probability needed to buy
+sell_below = 0.50              # a holding whose new probability is below this is sold
+cost_per_side = 0.001          # 0.10% per side until we have better data
+order_delay_minutes = 30       # send orders this long after the open
+max_price_age_minutes = 30     # older quotes count as stale
+
+[lessons]
+max_active = 15
+min_samples = 30
+min_distinct_dates = 10
