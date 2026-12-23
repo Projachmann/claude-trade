@@ -221,11 +221,12 @@ Finish, test and show each step before starting the next:
 - **Alerts go only to wins and losses** of closed D positions. The weekly report is a file, not an alert.
 - **Weekly report verdicts** need 120 trading days (portfolios) and 300 resolved predictions across 40 dates (skill); below that it says "too little data".
 - **Portfolio E (Claude's ranking).** Holds the 5 tickers with the highest raw 1m probabilities, however low. Reason: Claude's probabilities rarely reach 0.58, so C may sit in cash and C against B would mostly compare cash with stocks. E runs the same code as B (`plan_top5`): same horizon, sizing, limits and exits. Ties go to names already held, then the higher 1w probability. A holding Claude did not rate that day is sold; on a day without predictions only expired positions are sold. E's holdings are not added to Claude's candidates, so A-D are unaffected. E is never sent to Alpaca.
+- **B's top 5 counts tickers C or D hold** (fixed 2026-12-23, before the first execution). Holdings leave the screener's `rank` because Claude gets them as an extra group, so B would have been forced to sell them. B now uses the 5 best scores of the whole screen (`screener.top_ranked`).
 - **Ranking score.** Within each run: the Spearman correlation between Claude's raw probability and the return relative to SPY, and the return of the top 5 minus the rest. Averaged over runs with at least 10 resolved tickers. A horizon needs 40 independent (non-overlapping) periods before the report reads anything into it.
 
 ## Current state (updated 2026-12-23)
 
-All nine build steps are done and tested (291 tests on the laptop). The agent runs unattended.
+All nine build steps are done and tested (292 tests on the laptop). The agent runs unattended.
 
 **On fivepi:** the code lives in `~/claude-trade` (a clone of the public repo) with its own `.venv`. `.env` there holds the Alpaca paper keys, `CLAUDE_CODE_OAUTH_TOKEN` and `NTFY_TOPIC` (never put the topic in this public repo). Claude Code is installed in `~/.local/bin/claude`. Reach the Pi with `ssh jach@fivepi.local` on the home network.
 

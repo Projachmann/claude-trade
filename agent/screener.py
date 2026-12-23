@@ -157,6 +157,14 @@ def candidates(conn: sqlite3.Connection, screen_id: int) -> list[sqlite3.Row]:
         (screen_id,)).fetchall()
 
 
+def top_ranked(conn: sqlite3.Connection, screen_id: int, n: int) -> list[str]:
+    """The n best scores of the whole screen (portfolio B's list), current holdings included. Holdings have
+    no `rank` because Claude gets them as an extra group, but they keep their score. No score = not eligible."""
+    return [r[0] for r in conn.execute(
+        "SELECT symbol FROM screen_candidates WHERE screen_id = ? AND candidate_group IN ('screener', 'holding') "
+        "AND score IS NOT NULL ORDER BY score DESC, symbol LIMIT ?", (screen_id, n))]
+
+
 def save_assets(conn: sqlite3.Connection, assets: list[dict]) -> None:
     now = utc_now_iso()
     conn.executemany(

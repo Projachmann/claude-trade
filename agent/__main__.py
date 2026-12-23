@@ -329,8 +329,7 @@ def cmd_plan(settings, log, args) -> int:
     preds = todays_predictions(conn, as_of)
     if not preds:
         log.warning("no saved Claude predictions for %s: C, D and E only sell expired positions today", as_of)
-    top5 = [c["symbol"] for c in screener.candidates(conn, screen["id"])
-            if c["candidate_group"] == "screener" and c["rank"] and c["rank"] <= portfolios.B_TOP]
+    top5 = screener.top_ranked(conn, screen["id"], portfolios.B_TOP)
     inputs = portfolios.DayInputs(as_of=as_of, trade_session=trade_session, sessions=sessions, top5=top5,
                                   predictions=preds)
     plans = portfolios.plan_day(conn, inputs, cfg)

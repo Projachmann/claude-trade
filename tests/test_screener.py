@@ -228,3 +228,13 @@ def test_run_screen_end_to_end_and_rerun(tmp_path):
     calls = client.calls
     assert screener.run_screen(client, conn, config(), sess, holdings=["HELD"]) == sid   # rerun: same screen
     assert client.calls == calls                                                         # and no API calls
+
+
+def test_top_ranked_does_not_depend_on_what_other_portfolios_hold(tmp_path):
+    results = []
+    for i, holdings in enumerate([[], ["T29", "T27"], ["T03", "PENNY", "HELD"]]):   # top names, or poor/ineligible ones
+        conn = db.connect(tmp_path / f"{i}.db")
+        sid = screener.run_screen(FakeClient(*fake_market()), conn, config(), session(AS_OF), holdings=holdings)
+        results.append(screener.top_ranked(conn, sid, 3))
+        conn.close()
+    assert results == [["T29", "T28", "T27"]] * 3
