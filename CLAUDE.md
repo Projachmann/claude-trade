@@ -59,6 +59,7 @@ agent/
   report.py      weekly report
   notify.py      ntfy phone alerts
   db.py          SQLite schema (numbered migrations) and access
+  backup.py      nightly database copy to the USB stick
   lock.py, log.py, timeutil.py
 prompts/         daily_v2.md, review_v1.md (versioned; daily_v1.md = period 1)
 deploy/          systemd units and how to install them
@@ -239,19 +240,20 @@ Made together, after a literature check, so that the measurement restarts only o
 
 ## Current state (updated 2026-12-23)
 
-All nine build steps are done and tested (312 tests on the laptop). The agent runs unattended.
+All nine build steps are done and tested (318 tests on the laptop). The agent runs unattended.
 
 **On fivepi:** the code lives in `~/claude-trade` (a clone of the public repo) with its own `.venv`. `.env` there holds the Alpaca paper keys, `CLAUDE_CODE_OAUTH_TOKEN` and `NTFY_TOPIC`, and `SEC_CONTACT` (never put the topic in this public repo). Claude Code is installed in `~/.local/bin/claude`. Reach the Pi with `ssh jach@fivepi.local` on the home network.
 
-**Schedule (systemd, see `deploy/README.md`):** every unit pulls the newest code first.
+**Schedule (systemd, see `deploy/README.md`):** every unit except the backup pulls the newest code first.
 
 | Timer | When | Runs |
 |---|---|---|
 | `claude-trade-daily` | Mon-Fri 16:20 New York | `agent daily`: resolve, screen, Claude predictions, plan |
 | `claude-trade-execute` | Mon-Fri 10:00 New York | `agent execute`: price checks, simulated A-D fills, real D orders, reconcile |
 | `claude-trade-review` | Sat 12:00 Berlin | `agent review`, then `agent report` |
+| `claude-trade-backup` | Every night 23:45 Berlin | `agent backup`: database to `/mnt/schoolos/claude-trade/backups` on the USB stick, newest 14 kept. Never touch the SchoolOS folders on that stick |
 
-**Commands:** `check`, `account`, `screen`, `analyze [--no-save | --show-prompt]`, `resolve`, `scores`, `plan [--dry-run]`, `execute [--dry-run]`, `portfolios`, `review [--show-prompt]`, `lessons`, `report`, `order SYMBOL (--notional X | --all) [--side sell] [--dry-run]`, `order-status ID`.
+**Commands:** `check`, `account`, `screen`, `analyze [--no-save | --show-prompt]`, `resolve`, `scores`, `plan [--dry-run]`, `execute [--dry-run]`, `portfolios`, `review [--show-prompt]`, `lessons`, `report`, `backup`, `order SYMBOL (--notional X | --all) [--side sell] [--dry-run]`, `order-status ID`.
 
 **What has happened so far**
 - 2026-12-23: a manual $1 SPY paper order and its sale tested the order path; both are in the `orders` table as portfolio `manual`, and the account was back at $100.00 cash.

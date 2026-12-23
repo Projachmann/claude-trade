@@ -4,9 +4,10 @@ from __future__ import annotations
 import argparse
 import sys
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
+from pathlib import Path
 
-from . import analyst, db, facts, lessons, market, notify, orders, portfolios, predictions, report, review, scoring, screener, trader
+from . import analyst, backup, db, facts, lessons, market, notify, orders, portfolios, predictions, report, review, scoring, screener, trader
 from .alpaca import AlpacaClient, AlpacaError, OrdersBlocked, make_client_order_id
 from .config import ConfigError, load_settings, stop_file_present
 from .lock import AlreadyRunning, run_lock
@@ -502,11 +503,25 @@ def cmd_portfolios(settings, log, args) -> int:
     return 0
 
 
+def cmd_backup(settings, log, args) -> int:
+    """Copy the database to the USB stick and delete copies beyond the newest `keep`."""
+    cfg = settings.config["backup"]
+    try:
+        path, deleted = backup.make_backup(settings.db_path, Path(cfg["mount"]), cfg["folder"], cfg["keep"],
+                                           datetime.now().date().isoformat())
+    except backup.BackupError as e:
+        log.error("backup failed: %s", e)
+        return 1
+    log.info("backup written: %s (%.1f MB)%s", path, path.stat().st_size / 1e6,
+             f"; deleted {', '.join(deleted)}" if deleted else "")
+    return 0
+
+
 COMMANDS = {"check": cmd_check, "account": cmd_account, "order": cmd_order, "order-status": cmd_order_status,
             "screen": cmd_screen, "resolve": cmd_resolve, "scores": cmd_scores,
             "analyze": cmd_analyze, "plan": cmd_plan, "execute": cmd_execute, "portfolios": cmd_portfolios,
             "daily": cmd_daily, "review": cmd_review, "lessons": cmd_lessons,
-            "report": cmd_report}
+            "report": cmd_report, "backup": cmd_backup}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -530,6 +545,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--show-prompt", action="store_true", help="print the review prompt and stop")
     sub.add_parser("lessons", help="show all lessons (also writes lessons.md)")
     sub.add_parser("report", help="write the weekly report to reports/<date>.md")
+    sub.add_parser("backup", help="copy the database to the USB stick")
     p = sub.add_parser("order", help="send one small manual paper order")
     p.add_argument("symbol")
     p.add_argument("--side", choices=["buy", "sell"], default="buy")
@@ -560,7 +576,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
 
-SCHEDULED_JOBS = {"daily", "execute", "review", "report"}
+SCHEDULED_JOBS = {"daily", "execute", "review", "report", "backup"}
 
 
 def run_recorded(settings, log, args) -> int:

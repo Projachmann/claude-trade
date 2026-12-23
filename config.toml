@@ -55,3 +55,8 @@ review_min_resolved = 20       # below this, the weekend review skips the Claude
 min_samples = 100              # resolved predictions per horizon before calibration is used
 min_dates = 20
 pseudo_count = 20              # how strongly thin buckets stay at the stated probability
+
+[backup]
+mount = "/mnt/schoolos"        # the USB stick (shared with SchoolOS); must be mounted, or the backup fails
+folder = "claude-trade/backups"  # our own folder on it
+keep = 14                      # daily copies to keep

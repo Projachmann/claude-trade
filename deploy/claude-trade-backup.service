@@ -1,0 +1,11 @@
+[Unit]
+Description=Claude Trade: copy the database to the USB stick
+RequiresMountsFor=/mnt/schoolos
+
+[Service]
+Type=oneshot
+User=jach
+WorkingDirectory=/home/jach/claude-trade
+ExecStart=/home/jach/claude-trade/.venv/bin/python -m agent backup
+TimeoutStartSec=600
+Nice=10

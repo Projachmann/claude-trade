@@ -197,6 +197,11 @@ def validate_config(config: dict) -> None:
     _require(config, "lessons", "max_shift", float, 0.01, 0.25)
     _require(config, "lessons", "max_proposals", int, 0, 5)
     _require(config, "lessons", "review_min_resolved", int, 0)
+    _require(config, "backup", "mount", str)
+    folder = _require(config, "backup", "folder", str)
+    if not folder or folder.startswith(("/", "\\")) or ".." in folder:
+        raise ConfigError("[backup] folder must be a folder below the mount")
+    _require(config, "backup", "keep", int, 1, 1000)
     _require(config, "calibration", "min_samples", int, 30)
     _require(config, "calibration", "min_dates", int, 10)
     _require(config, "calibration", "pseudo_count", float, 1, 1000)

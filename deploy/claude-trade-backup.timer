@@ -1,0 +1,9 @@
+[Unit]
+Description=Claude Trade: database backup, every night 23:45 Berlin time (after the daily job)
+
+[Timer]
+OnCalendar=*-*-* 23:45 Europe/Berlin
+Persistent=true
+
+[Install]
+WantedBy=timers.target
