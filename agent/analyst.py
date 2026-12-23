@@ -79,7 +79,7 @@ def ticker_table(conn: sqlite3.Connection, candidates: list[sqlite3.Row], as_of:
         vol_x = f"{c['volume_ratio']:.2f}" if c["volume_ratio"] is not None else "n/a"
         volat = _volatility(closes)
         lines.append(f"| {c['symbol']} | {name} | {close} | {dv} | {_pct(_ret(closes, 5))} | {_pct(_ret(closes, 21))} "
-                     f"| {_pct(c['momentum'])} | {_pct(c['trend'])} | {vol_x} | {_pct(volat) if volat else 'n/a'} |")
+                     f"| {_pct(c['momentum'])} | {_pct(c['trend'])} | {vol_x} | {f'{volat:.0%}' if volat else 'n/a'} |")
     return "\n".join(lines)
 
 
