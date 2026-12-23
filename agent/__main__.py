@@ -6,7 +6,7 @@ import sys
 import time
 from datetime import timedelta
 
-from . import analyst, db, lessons, market, notify, orders, portfolios, predictions, review, scoring, screener, trader
+from . import analyst, db, lessons, market, notify, orders, portfolios, predictions, report, review, scoring, screener, trader
 from .alpaca import AlpacaClient, AlpacaError, OrdersBlocked, make_client_order_id
 from .config import ConfigError, load_settings, stop_file_present
 from .lock import AlreadyRunning, run_lock
@@ -448,6 +448,31 @@ def cmd_lessons(settings, log, args) -> int:
     return 0
 
 
+def cmd_report(settings, log, args) -> int:
+    """Write the weekly Markdown report to reports/<date>.md (and print it)."""
+    cfg = settings.config
+    client = make_client(settings)
+    conn = db.connect(settings.db_path)
+    today = to_new_york(utc_now()).date()
+    week = [s.date for s in market.sessions_between(client, today - timedelta(days=7), today)
+            if s.close + market.SIP_DELAY <= utc_now()]
+    stop = settings.root / "STOP"
+    try:
+        account = client.get_account()
+    except AlpacaError as e:
+        log.warning("could not read the Alpaca account: %s", e)
+        account = None
+    text = report.build(conn, today=today, sessions=week, horizons=cfg["predictions"]["horizons"],
+                        start_balance=cfg["general"]["start_balance"],
+                        stop_reason=stop.read_text(encoding="utf-8") if stop.exists() else None, real_account=account)
+    out = settings.root / "reports" / f"{today.isoformat()}.md"
+    out.parent.mkdir(exist_ok=True)
+    out.write_text(text, encoding="utf-8")
+    print(text)
+    log.info("report written to %s", out)
+    return 0
+
+
 def cmd_portfolios(settings, log, args) -> int:
     conn = db.connect(settings.db_path)
     print(f"\n{'pf':3} {'equity':>9} {'cash':>9} {'return':>8} {'drawdown':>9} {'max dd':>8}  positions")
@@ -467,7 +492,8 @@ def cmd_portfolios(settings, log, args) -> int:
 COMMANDS = {"check": cmd_check, "account": cmd_account, "order": cmd_order, "order-status": cmd_order_status,
             "screen": cmd_screen, "resolve": cmd_resolve, "scores": cmd_scores,
             "analyze": cmd_analyze, "plan": cmd_plan, "execute": cmd_execute, "portfolios": cmd_portfolios,
-            "daily": cmd_daily, "review": cmd_review, "lessons": cmd_lessons}
+            "daily": cmd_daily, "review": cmd_review, "lessons": cmd_lessons,
+            "report": cmd_report}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -490,6 +516,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("review", help="weekend review: test lessons, ask Claude for new candidates")
     p.add_argument("--show-prompt", action="store_true", help="print the review prompt and stop")
     sub.add_parser("lessons", help="show all lessons (also writes lessons.md)")
+    sub.add_parser("report", help="write the weekly report to reports/<date>.md")
     p = sub.add_parser("order", help="send one small manual paper order")
     p.add_argument("symbol")
     p.add_argument("--side", choices=["buy", "sell"], default="buy")
@@ -509,13 +536,37 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         with run_lock(settings.path("data/agent.lock")):
-            return COMMANDS[args.command](settings, log, args)
+            if args.command not in SCHEDULED_JOBS:
+                return COMMANDS[args.command](settings, log, args)
+            return run_recorded(settings, log, args)
     except AlreadyRunning as e:
         log.warning("%s; exiting", e)
         return 3
     except (AlpacaError, ConfigError) as e:
         log.error("%s", e)
         return 1
+
+
+SCHEDULED_JOBS = {"daily", "execute", "review", "report"}
+
+
+def run_recorded(settings, log, args) -> int:
+    """Run a scheduled job and record its start, end and outcome in job_runs (for the weekly report)."""
+    conn = db.connect(settings.db_path)
+    run_id = conn.execute("INSERT INTO job_runs (job, run_key, started_at, status) VALUES (?, ?, ?, 'running')",
+                          (args.command, to_new_york(utc_now()).date().isoformat(), to_utc_iso(utc_now()))).lastrowid
+    conn.commit()
+    message = None
+    try:
+        code = COMMANDS[args.command](settings, log, args)
+    except Exception as e:          # record it, then let the exit code say "failed"
+        log.exception("job %s crashed", args.command)
+        code, message = 1, f"{type(e).__name__}: {e}"[:500]
+    conn.execute("UPDATE job_runs SET finished_at = ?, status = ?, message = ? WHERE id = ?",
+                 (to_utc_iso(utc_now()), "ok" if code == 0 else "failed",
+                  message or (None if code == 0 else f"exit code {code}; see logs/agent.log"), run_id))
+    conn.commit()
+    return code
 
 
 if __name__ == "__main__":
