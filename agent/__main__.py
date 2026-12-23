@@ -6,12 +6,12 @@ import sys
 import time
 from datetime import timedelta
 
-from . import db, market, orders, screener
+from . import db, market, orders, scoring, screener
 from .alpaca import AlpacaClient, AlpacaError, OrdersBlocked, make_client_order_id
 from .config import ConfigError, load_settings, stop_file_present
 from .lock import AlreadyRunning, run_lock
 from .log import setup_logging
-from .timeutil import to_new_york, utc_now
+from .timeutil import parse_utc_iso, to_new_york, utc_now
 
 MANUAL_ORDER_MAX_USD = 5.0   # hand-made test orders stay tiny
 
@@ -145,8 +145,50 @@ def cmd_screen(settings, log, args) -> int:
     return 0
 
 
+def resolve_all(client, conn, now) -> tuple[int, int]:
+    """Record reference prices and outcomes that have become available. Safe to run any time."""
+    oldest = conn.execute(
+        """SELECT MIN(created_at) FROM predictions p
+           WHERE NOT EXISTS (SELECT 1 FROM prediction_outcomes o WHERE o.prediction_id = p.id)""").fetchone()[0]
+    if oldest is None:
+        return 0, 0
+    start = to_new_york(parse_utc_iso(oldest)).date() - timedelta(days=7)
+    sessions = market.sessions_between(client, start, to_new_york(now).date() + timedelta(days=7))
+    prices = scoring.Prices(client)
+    return (scoring.record_references(conn, prices, sessions, now),
+            scoring.resolve_due(conn, prices, sessions, now))
+
+
+def cmd_resolve(settings, log, args) -> int:
+    conn = db.connect(settings.db_path)
+    refs, outcomes = resolve_all(make_client(settings), conn, utc_now())
+    log.info("recorded %d reference prices and %d outcomes", refs, outcomes)
+    return 0
+
+
+def print_scores(conn, horizons) -> None:
+    print(f"\n{'horizon':7} {'n':>5} {'dates':>5} {'beat%':>6} {'Brier C':>8} {'Brier D':>8} {'base':>7} "
+          f"{'skill C':>8} {'skill D':>8}")
+    for r in scoring.brier_table(conn, horizons):
+        if not r["n"]:
+            print(f"{r['horizon']:7} {0:>5} {0:>5}   (no resolved predictions yet)")
+            continue
+        print(f"{r['horizon']:7} {r['n']:>5} {r['dates']:>5} {r['beat_rate']:>6.0%} {r['brier_raw']:>8.4f} "
+              f"{r['brier_adjusted']:>8.4f} {r['brier_base']:>7.4f} {r['skill_raw']:>+8.1%} {r['skill_adjusted']:>+8.1%}")
+    print("\nCalibration (raw probabilities, all horizons):")
+    print(f"{'bucket':>11} {'n':>5} {'said':>6} {'happened':>9}")
+    for b in scoring.calibration(conn):
+        print(f"{b['low']:.1f} - {b['high']:.1f} {b['n']:>5} {b['mean_prob']:>6.0%} {b['observed']:>9.0%}")
+    print("\nSkill > 0 means better than always predicting the base rate. Small samples prove nothing.")
+
+
+def cmd_scores(settings, log, args) -> int:
+    print_scores(db.connect(settings.db_path), settings.config["predictions"]["horizons"])
+    return 0
+
+
 COMMANDS = {"check": cmd_check, "account": cmd_account, "order": cmd_order, "order-status": cmd_order_status,
-            "screen": cmd_screen}
+            "screen": cmd_screen, "resolve": cmd_resolve, "scores": cmd_scores}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -155,6 +197,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("check", help="validate config, guards and database")
     sub.add_parser("account", help="show paper account, clock and calendar (read-only)")
     sub.add_parser("screen", help="screen all tickers down to the daily candidates (read-only)")
+    sub.add_parser("resolve", help="record reference prices and outcomes of due predictions")
+    sub.add_parser("scores", help="print Brier scores and calibration")
     p = sub.add_parser("order", help="send one small manual paper order")
     p.add_argument("symbol")
     p.add_argument("--side", choices=["buy", "sell"], default="buy")

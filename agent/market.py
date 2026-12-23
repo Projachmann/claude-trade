@@ -17,6 +17,11 @@ class Session:
     close: datetime   # UTC; early closes are already reflected by Alpaca
 
 
+def bar_date(bar: dict) -> date:
+    """Alpaca daily bars are stamped at midnight New York time of the session date."""
+    return to_new_york(parse_utc_iso(bar["t"])).date()
+
+
 def parse_sessions(calendar: list[dict]) -> list[Session]:
     return [Session(date.fromisoformat(d["date"]), parse_utc_iso(d["core_start"]), parse_utc_iso(d["core_end"]))
             for d in calendar]

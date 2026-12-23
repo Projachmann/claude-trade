@@ -25,8 +25,8 @@ from dataclasses import asdict, dataclass
 from datetime import date, timedelta
 from statistics import mean, median
 
-from .market import Session
-from .timeutil import parse_utc_iso, to_new_york, to_utc_iso, utc_now_iso
+from .market import Session, bar_date
+from .timeutil import to_utc_iso, utc_now_iso
 
 log = logging.getLogger(__name__)
 
@@ -76,11 +76,6 @@ class Features:
     momentum: float
     trend: float
     volume_ratio: float
-
-
-def bar_date(bar: dict) -> date:
-    """Alpaca daily bars are stamped at midnight New York time of the session date."""
-    return to_new_york(parse_utc_iso(bar["t"])).date()
 
 
 def compute_features(symbol: str, bars: list[dict], as_of: date, lookback: int) -> Features | None:
