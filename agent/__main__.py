@@ -188,6 +188,13 @@ def print_scores(conn, horizons) -> None:
             continue
         print(f"{r['horizon']:7} {r['n']:>5} {r['dates']:>5} {r['beat_rate']:>6.0%} {r['brier_raw']:>8.4f} "
               f"{r['brier_adjusted']:>8.4f} {r['brier_base']:>7.4f} {r['skill_raw']:>+8.1%} {r['skill_adjusted']:>+8.1%}")
+    print("\nRanking (did higher-rated tickers return more? correlation 0 = no skill):")
+    print(f"{'horizon':7} {'runs':>5} {'indep.':>6} {'corr':>7} {'top5-rest':>10}")
+    for r in scoring.ranking_table(conn, horizons):
+        if r["runs"]:
+            print(f"{r['horizon']:7} {r['runs']:>5} {r['independent']:>6} {r['correlation']:>+7.3f} {r['spread']:>+10.2%}")
+        else:
+            print(f"{r['horizon']:7} {0:>5} {0:>6}   (no resolved runs yet)")
     print("\nCalibration (raw probabilities, all horizons):")
     print(f"{'bucket':>11} {'n':>5} {'said':>6} {'happened':>9}")
     for b in scoring.calibration(conn):
@@ -288,7 +295,7 @@ def todays_predictions(conn, as_of: str) -> dict:
 
 
 def cmd_plan(settings, log, args) -> int:
-    """After the close: value the portfolios and plan the next session's trades (A, B, C, D)."""
+    """After the close: value the portfolios and plan the next session's trades (A-E)."""
     cfg = settings.config
     client = make_client(settings)
     conn = db.connect(settings.db_path)
@@ -315,13 +322,13 @@ def cmd_plan(settings, log, args) -> int:
                 log.info("corporate action applied: %s", n)
         values = portfolios.snapshot(conn, as_of)
         log.info("equity at the %s close: %s", as_of, ", ".join(f"{p} ${v:.2f}" for p, v in values.items()))
-    elif not portfolios.is_started(conn, "D"):
-        log.info("dry run: portfolios not started yet; planning as if each had $%.2f", cfg["general"]["start_balance"])
+    elif not all(portfolios.is_started(conn, p) for p in portfolios.PORTFOLIOS):
+        log.info("dry run: some portfolios not started yet; planning as if each of those had $%.2f", cfg["general"]["start_balance"])
         portfolios.start(conn, trade_session.date.isoformat(), cfg["general"]["start_balance"], commit=False)
 
     preds = todays_predictions(conn, as_of)
     if not preds:
-        log.warning("no saved Claude predictions for %s: C and D only sell expired positions today", as_of)
+        log.warning("no saved Claude predictions for %s: C, D and E only sell expired positions today", as_of)
     top5 = [c["symbol"] for c in screener.candidates(conn, screen["id"])
             if c["candidate_group"] == "screener" and c["rank"] and c["rank"] <= portfolios.B_TOP]
     inputs = portfolios.DayInputs(as_of=as_of, trade_session=trade_session, sessions=sessions, top5=top5,
@@ -345,7 +352,7 @@ def cmd_plan(settings, log, args) -> int:
 
 
 def cmd_execute(settings, log, args) -> int:
-    """In the session, after the open delay: check prices, fill A-D in the simulation, send D to Alpaca."""
+    """In the session, after the open delay: check prices, fill A-E in the simulation, send D to Alpaca."""
     cfg = settings.config
     client = make_client(settings)
     conn = db.connect(settings.db_path)
@@ -507,11 +514,11 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("analyze", help="ask Claude for today's predictions (never places orders)")
     p.add_argument("--no-save", action="store_true", help="show the predictions but do not store them")
     p.add_argument("--show-prompt", action="store_true", help="print the prompt and stop (no Claude call)")
-    p = sub.add_parser("plan", help="after the close: value portfolios A-D and plan the next session")
+    p = sub.add_parser("plan", help="after the close: value portfolios A-E and plan the next session")
     p.add_argument("--dry-run", action="store_true", help="show the plan, save nothing")
-    p = sub.add_parser("execute", help="in the session: fill A-D (simulated) and send D to Alpaca")
+    p = sub.add_parser("execute", help="in the session: fill A-E (simulated) and send D to Alpaca")
     p.add_argument("--dry-run", action="store_true", help="check prices and show what would happen; send nothing")
-    sub.add_parser("portfolios", help="show A-D: equity, cash, drawdown, positions")
+    sub.add_parser("portfolios", help="show A-E: equity, cash, drawdown, positions")
     sub.add_parser("daily", help="after-close job: resolve, analyze, plan (the timer runs this)")
     p = sub.add_parser("review", help="weekend review: test lessons, ask Claude for new candidates")
     p.add_argument("--show-prompt", action="store_true", help="print the review prompt and stop")

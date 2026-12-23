@@ -85,3 +85,30 @@ def test_ref_for_missing_prediction_rejected(conn):
         conn.execute(
             "INSERT INTO prediction_refs (prediction_id, recorded_at, ref_time, symbol_price, spy_price) "
             "VALUES (999, 't', 't', 10, 500)")
+
+
+def test_migration_6_keeps_rows_references_and_append_only(tmp_path, monkeypatch):
+    path = tmp_path / "old.db"
+    with monkeypatch.context() as m:
+        m.setattr(db, "MIGRATIONS", db.MIGRATIONS[:5])
+        old = db.connect(path)
+        old.execute("INSERT INTO planned_trades (id, created_at, trade_date, portfolio, symbol, side, notional, reason) "
+                    "VALUES (7, 't', '2026-12-24', 'D', 'AAA', 'buy', 20, 'r')")
+        old.execute("INSERT INTO ledger (id, created_at, trade_date, portfolio, kind, symbol, qty, price, cash, "
+                    "planned_trade_id) VALUES (3, 't', '2026-12-24', 'D', 'buy', 'AAA', 2, 10, -20, 7)")
+        old.commit()
+        before = [[tuple(r) for r in old.execute(f"SELECT * FROM {t}")] for t in ("planned_trades", "ledger")]
+        old.close()
+    c = db.connect(path)
+    assert db.schema_version(c) == len(db.MIGRATIONS)
+    assert [[tuple(r) for r in c.execute(f"SELECT * FROM {t}")] for t in ("planned_trades", "ledger")] == before
+    assert c.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert c.execute("PRAGMA foreign_key_list(ledger)").fetchone()["table"] == "planned_trades"
+    c.execute("INSERT INTO ledger (created_at, trade_date, portfolio, kind, cash) VALUES ('t', 'd', 'E', 'deposit', 100)")
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+        c.execute("INSERT INTO ledger (created_at, trade_date, portfolio, kind, cash) VALUES ('t', 'd', 'F', 'deposit', 1)")
+    with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+        c.execute("UPDATE ledger SET cash = 0")
+    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+        c.execute("DELETE FROM planned_trades WHERE id = 7")
+    c.close()

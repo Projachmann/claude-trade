@@ -288,6 +288,58 @@ MIGRATIONS: list[str] = [
     """
     + _append_only_triggers("lesson_events")
     + _append_only_triggers("prediction_adjustments"),
+
+    # 6: portfolio E. SQLite cannot change a CHECK, so both tables are rebuilt with every row kept.
+    # The renames at the end also update the ledger's reference to planned_trades.
+    """
+    CREATE TABLE planned_trades_new (
+        id            INTEGER PRIMARY KEY,
+        created_at    TEXT NOT NULL,
+        trade_date    TEXT NOT NULL,            -- the session in which it should execute
+        portfolio     TEXT NOT NULL CHECK (portfolio IN ('A', 'B', 'C', 'D', 'E')),
+        symbol        TEXT NOT NULL,
+        side          TEXT NOT NULL CHECK (side IN ('buy', 'sell')),
+        notional      REAL CHECK (notional > 0),     -- buys: dollars to spend before costs
+        horizon       TEXT,                          -- buys: the horizon that justified it
+        prediction_id INTEGER REFERENCES predictions (id),
+        prob          REAL,
+        edge          REAL,
+        reason        TEXT NOT NULL,
+        status        TEXT NOT NULL DEFAULT 'planned' CHECK (status IN ('planned', 'filled', 'skipped')),
+        fill_price    REAL,
+        fill_qty      REAL,
+        cost          REAL,
+        executed_at   TEXT,
+        skip_reason   TEXT,
+        UNIQUE (trade_date, portfolio, symbol, side)
+    );
+    INSERT INTO planned_trades_new SELECT * FROM planned_trades;
+
+    CREATE TABLE ledger_new (
+        id               INTEGER PRIMARY KEY,
+        created_at       TEXT NOT NULL,
+        trade_date       TEXT NOT NULL,
+        portfolio        TEXT NOT NULL CHECK (portfolio IN ('A', 'B', 'C', 'D', 'E')),
+        kind             TEXT NOT NULL CHECK (kind IN ('deposit', 'buy', 'sell', 'dividend', 'split', 'merger')),
+        symbol           TEXT,
+        qty              REAL NOT NULL DEFAULT 0,   -- change in shares
+        price            REAL,
+        cash             REAL NOT NULL,             -- change in cash, costs included
+        cost             REAL NOT NULL DEFAULT 0,
+        planned_trade_id INTEGER UNIQUE REFERENCES planned_trades_new (id),
+        action_id        TEXT,                      -- corporate action applied (splits, dividends, mergers)
+        note             TEXT,
+        UNIQUE (portfolio, action_id)
+    );
+    INSERT INTO ledger_new SELECT * FROM ledger;
+
+    DROP TABLE ledger;
+    DROP TABLE planned_trades;
+    ALTER TABLE planned_trades_new RENAME TO planned_trades;
+    ALTER TABLE ledger_new RENAME TO ledger;
+    CREATE INDEX ledger_portfolio ON ledger (portfolio, symbol);
+    """
+    + _append_only_triggers("ledger"),
 ]
 
 

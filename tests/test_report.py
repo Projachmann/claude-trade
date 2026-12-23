@@ -29,7 +29,7 @@ def test_empty_database_report_is_honest(tmp_path):
 def test_report_with_data(tmp_path):
     conn = db.connect(tmp_path / "t.db")
     pf.start(conn, "2027-01-11", 100.0)
-    for p, eq in {"A": 101.0, "B": 99.0, "C": 102.0, "D": 100.5}.items():
+    for p, eq in {"A": 101.0, "B": 99.0, "C": 102.0, "D": 100.5, "E": 98.0}.items():
         conn.execute("INSERT INTO portfolio_values VALUES (?, '2027-01-12', 0, 0, ?)", (p, eq))
     add(conn, date(2027, 1, 4), 0.7, 1)
     add(conn, date(2027, 1, 5), 0.6, 0, group="control")
@@ -44,7 +44,7 @@ def test_report_with_data(tmp_path):
     assert "control: Brier" in text and "screener: Brier" in text
     assert f"proposed #{lid}" in text
     assert "1 failed jobs" in text
-    assert "Too little data for a conclusion** about A-D" in text
+    assert "Too little data for a conclusion** about A-E" in text
 
 
 def test_stop_file_is_shown_first(tmp_path):

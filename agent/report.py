@@ -1,7 +1,8 @@
-"""Weekly report: a short Markdown file with the numbers that answer the project's two questions.
+"""Weekly report: a short Markdown file with the numbers that answer the project's questions.
 
 - Does Claude add value?   Only if C beats B.
 - Does learning add value? Only if D beats C.
+- Does Claude rank tickers better than plain rules? Only if E beats B.
 
 It says plainly when there is too little data, which will be the case for months.
 """
@@ -16,6 +17,7 @@ from . import lessons, portfolios as pf, scoring
 MIN_TRADING_DAYS_FOR_PORTFOLIO_VERDICT = 120
 MIN_RESOLVED_FOR_SKILL_VERDICT = 300
 MIN_DATES_FOR_SKILL_VERDICT = 40
+MIN_PERIODS_FOR_RANKING_VERDICT = 40
 
 
 def _pct(v, spec="+.2%"):
@@ -46,11 +48,12 @@ def portfolio_section(conn: sqlite3.Connection, start_balance: float, week_start
     days = conn.execute("SELECT COUNT(DISTINCT date) FROM portfolio_values").fetchone()[0]
     lines += ["", f"Trading days measured: {days}."]
     if days < MIN_TRADING_DAYS_FOR_PORTFOLIO_VERDICT:
-        lines.append(f"**Too little data for a conclusion** about A-D (fewer than "
+        lines.append(f"**Too little data for a conclusion** about A-E (fewer than "
                      f"{MIN_TRADING_DAYS_FOR_PORTFOLIO_VERDICT} trading days). Differences so far are mostly noise.")
-    elif "B" in equity and "C" in equity and "D" in equity:
+    elif all(p in equity for p in "BCDE"):
         lines.append(f"C {'beats' if equity['C'] > equity['B'] else 'does not beat'} B, and D "
                      f"{'beats' if equity['D'] > equity['C'] else 'does not beat'} C so far. "
+                     f"E {'beats' if equity['E'] > equity['B'] else 'does not beat'} B. "
                      "A few good months are not proof of an edge.")
     return lines
 
@@ -85,6 +88,30 @@ def skill_section(conn: sqlite3.Connection, horizons: list[str]) -> list[str]:
         lines.append(f"**Too little data for a conclusion** about skill ({total_n} resolved predictions, at most "
                      f"{total_dates} dates per horizon). Same-day predictions are not independent, so the number of "
                      "dates matters more than the number of predictions.")
+    return lines
+
+
+def ranking_section(conn: sqlite3.Connection, horizons: list[str]) -> list[str]:
+    lines = ["## Ranking skill (did higher-rated tickers return more?)", "",
+             "Correlation: +1 = perfect order, 0 = no skill, below 0 = worse than chance. Top 5 minus rest: average "
+             "return difference between Claude's 5 highest-rated tickers and the others, before costs.", "",
+             "| horizon | runs | independent periods | rank correlation | runs above 0 | top 5 minus rest |",
+             "|---|---|---|---|---|---|"]
+    enough = []
+    for r in scoring.ranking_table(conn, horizons):
+        if not r["runs"]:
+            lines.append(f"| {r['horizon']} | 0 | 0 | | | |")
+            continue
+        lines.append(f"| {r['horizon']} | {r['runs']} | {r['independent']} | {r['correlation']:+.3f} | "
+                     f"{r['positive']:.0%} | {_pct(r['spread'])} |")
+        if r["independent"] >= MIN_PERIODS_FOR_RANKING_VERDICT:
+            enough.append(r["horizon"])
+    lines.append("")
+    if enough:
+        lines.append(f"Only these horizons have enough data to read anything into: {', '.join(enough)}.")
+    else:
+        lines.append(f"**Too little data for a conclusion** about ranking (no horizon has "
+                     f"{MIN_PERIODS_FOR_RANKING_VERDICT} independent periods yet).")
     return lines
 
 
@@ -168,7 +195,7 @@ def build(conn: sqlite3.Connection, *, today: date, sessions: list[date], horizo
         lines += ["", f"Alpaca paper account (D): equity ${float(real_account['equity']):.2f}, "
                       f"cash ${float(real_account['cash']):.2f}."]
     for section in (portfolio_section(conn, start_balance, week_start), skill_section(conn, horizons),
-                    calibration_section(conn), activity_section(conn, week_start, sessions),
-                    lessons_section(conn, week_start)):
+                    ranking_section(conn, horizons), calibration_section(conn),
+                    activity_section(conn, week_start, sessions), lessons_section(conn, week_start)):
         lines += [""] + section
     return "\n".join(lines) + "\n"

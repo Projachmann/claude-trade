@@ -1,5 +1,5 @@
 [Unit]
-Description=Claude Trade: execute planned trades (simulated A-D, paper orders for D)
+Description=Claude Trade: execute planned trades (simulated A-E, paper orders for D)
 Wants=network-online.target
 After=network-online.target
 

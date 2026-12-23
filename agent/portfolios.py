@@ -5,6 +5,8 @@ B  Rules only:        the screener's top 5 (no Claude). Sells when the horizon (
                       ticker leaves the top 5.
 C  Claude:            Claude's raw probabilities.
 D  Claude + lessons:  the same run, adjusted probabilities. D is also sent to Alpaca (see trader.py).
+E  Claude's ranking:  the 5 tickers with Claude's highest raw 1-month probabilities, however low they
+                      are. Same exit rules as B, so E against B compares only how the 5 are picked.
 
 Planning happens after the close; execution in the next session, ~30 minutes after the open,
 at one live price per symbol shared by all portfolios.
@@ -23,10 +25,10 @@ from .timeutil import utc_now_iso
 
 log = logging.getLogger(__name__)
 
-PORTFOLIOS = ("A", "B", "C", "D")
+PORTFOLIOS = ("A", "B", "C", "D", "E")
 INDEX = "SPY"
-B_TOP = 5
-B_HORIZON = "1m"
+B_TOP = 5            # B and E both hold a top 5
+B_HORIZON = "1m"     # and both use this horizon
 PROB_COLUMN = {"C": "prob_raw", "D": "prob_adjusted"}
 EPS = 1e-9
 
@@ -166,26 +168,54 @@ def plan_index(conn, inputs: DayInputs, cfg: dict) -> list[Plan]:
         if notional >= cfg["risk"]["min_order_usd"] else []
 
 
-def plan_rules(conn, inputs: DayInputs, cfg: dict) -> list[Plan]:
-    held, m, plans = positions(conn, "B"), meta(conn, "B"), []
+def plan_top5(conn, portfolio: str, top5: list[str], source: str, inputs: DayInputs, cfg: dict,
+              preds: dict[str, sqlite3.Row] | None = None) -> list[Plan]:
+    """Hold the names in `top5`: sell what left it or reached its horizon, buy what is missing.
+    B and E share this code, so the only difference between them is who picked the list."""
+    held, m, plans = positions(conn, portfolio), meta(conn, portfolio), []
+    preds = preds or {}
     trade_day = inputs.trade_session.date.isoformat()
     for sym in held:
-        if sym not in inputs.top5:
-            plans.append(Plan("B", sym, "sell", "left the screener's top 5"))
+        if sym not in top5:
+            plans.append(Plan(portfolio, sym, "sell", f"left {source}'s top 5"))
         elif sym in m and m[sym]["exit_due"] <= trade_day:
-            plans.append(Plan("B", sym, "sell", f"horizon {m[sym]['horizon']} ended"))
-    book = _book(conn, "B", inputs.as_of)
+            plans.append(Plan(portfolio, sym, "sell", f"horizon {m[sym]['horizon']} ended"))
+    book = _book(conn, portfolio, inputs.as_of)
     book.positions -= len(plans)   # sold positions free a slot (their cash is not counted until sold)
-    for rank, sym in enumerate(inputs.top5, start=1):
+    for rank, sym in enumerate(top5, start=1):
         if sym in held:
             continue
         notional, why = risk.size_buy(book, cfg["risk"])
         if not notional:
-            inputs.skipped.append(("B", sym, why))
+            inputs.skipped.append((portfolio, sym, why))
             continue
-        plans.append(Plan("B", sym, "buy", f"screener rank {rank}", notional=notional, horizon=B_HORIZON))
+        pred = preds.get(sym)
+        plans.append(Plan(portfolio, sym, "buy", f"{source} rank {rank}", notional=notional, horizon=B_HORIZON,
+                          prediction_id=pred["id"] if pred is not None else None,
+                          prob=pred["prob_raw"] if pred is not None else None))
         risk.take(book, notional, cfg["risk"])
     return plans
+
+
+def plan_rules(conn, inputs: DayInputs, cfg: dict) -> list[Plan]:
+    return plan_top5(conn, "B", inputs.top5, "screener", inputs, cfg)
+
+
+def claude_top5(inputs: DayInputs, held: dict[str, float]) -> list[str]:
+    """Claude's 5 highest raw 1-month probabilities. Ties are common (two decimals), so they go to
+    names already held (no pointless trading), then the higher 1-week probability, then the symbol."""
+    month = {s: p["prob_raw"] for (s, h), p in inputs.predictions.items() if h == B_HORIZON}
+    week = {s: p["prob_raw"] for (s, h), p in inputs.predictions.items() if h == "1w"}
+    return sorted(month, key=lambda s: (-month[s], s not in held, -week.get(s, 0.0), s))[:B_TOP]
+
+
+def plan_ranking(conn, inputs: DayInputs, cfg: dict) -> list[Plan]:
+    held = positions(conn, "E")
+    top5 = claude_top5(inputs, held)
+    if not top5:              # no Claude run today: there is no new list, so only expired positions are sold
+        top5 = list(held)
+    preds = {s: p for (s, h), p in inputs.predictions.items() if h == B_HORIZON}
+    return plan_top5(conn, "E", top5, "Claude", inputs, cfg, preds)
 
 
 def plan_claude(conn, portfolio: str, inputs: DayInputs, cfg: dict) -> list[Plan]:
@@ -243,7 +273,7 @@ def plan_day(conn, inputs: DayInputs, cfg: dict) -> list[Plan]:
     plans = plan_index(conn, inputs, cfg) + plan_rules(conn, inputs, cfg)
     for p in ("C", "D"):
         plans += plan_claude(conn, p, inputs, cfg)
-    return plans
+    return plans + plan_ranking(conn, inputs, cfg)
 
 
 def save_plans(conn, plans: list[Plan], trade_date: str) -> int:

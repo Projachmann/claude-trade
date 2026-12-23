@@ -1,4 +1,4 @@
-"""Next-session execution: price checks, simulated fills for A-D, real paper orders for D,
+"""Next-session execution: price checks, simulated fills for A-E, real paper orders for D,
 and reconciliation with Alpaca.
 
 If Alpaca's positions disagree with what our order records say we should hold, this module

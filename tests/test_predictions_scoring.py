@@ -331,3 +331,48 @@ def test_calibration_buckets(conn):
     table = scoring.calibration(conn)
     assert [(b["low"], b["n"]) for b in table] == [(0.1, 1), (0.7, 4), (0.9, 1)]
     assert table[1]["observed"] == 0.75 and table[1]["mean_prob"] == pytest.approx(0.75)
+
+
+# --- ranking ------------------------------------------------------------------------------------------
+
+def add_run(conn, day, probs, returns, spy=0.01, horizon="1d", horizon_days=1):
+    for i, (p, r) in enumerate(zip(probs, returns)):
+        cur = conn.execute(
+            """INSERT INTO predictions (created_at, data_as_of, symbol, horizon, horizon_days, prob_raw, prob_adjusted,
+                   reasoning, main_risk, candidate_group, model, prompt_version, lessons_version, due_date)
+               VALUES (?, 't', ?, ?, ?, ?, 0.5, 'r', 'k', 'screener', 'm', 'p', 'l', 'd')""",
+            (f"{day}T22:00:00Z", f"S{i:02}", horizon, horizon_days, p))
+        conn.execute("INSERT INTO prediction_outcomes (prediction_id, resolved_at, status, symbol_return, spy_return, "
+                     "beat) VALUES (?, 't', 'resolved', ?, ?, ?)", (cur.lastrowid, r, spy, int(r > spy)))
+
+
+def test_rank_correlation():
+    assert scoring.rank_correlation([1, 2, 3], [10, 20, 900]) == pytest.approx(1)
+    assert scoring.rank_correlation([3, 1, 2], [-5, 9, 0]) == pytest.approx(-1)
+    assert scoring.rank_correlation([1, 1, 2, 2], [1, 2, 3, 4]) == pytest.approx(4 / 20 ** 0.5)   # ties
+    assert scoring.rank_correlation([0.5, 0.5, 0.5], [1, 2, 3]) == 0.0
+
+
+def test_ranking_table_averages_runs(conn):
+    probs = [0.40 + i / 100 for i in range(10)]
+    up = [i / 100 for i in range(10)]
+    add_run(conn, "2026-12-01", probs, up)                            # perfect order
+    add_run(conn, "2026-12-02", probs, up[::-1])                      # reversed
+    add_run(conn, "2026-12-03", probs, up)
+    add_run(conn, "2026-12-04", probs[:9], up[:9])                    # too few tickers: ignored
+    [row] = scoring.ranking_table(conn, ["1d"])
+    assert (row["runs"], row["independent"]) == (3, 3)
+    assert row["correlation"] == pytest.approx(1 / 3) and row["positive"] == pytest.approx(2 / 3)
+    assert row["spread"] == pytest.approx(0.05 / 3)
+
+
+def test_ranking_counts_overlapping_runs_once(conn):
+    for d in range(1, 13):
+        add_run(conn, f"2026-12-{d:02}", [0.4 + i / 100 for i in range(10)], [i / 100 for i in range(10)],
+                horizon="1w", horizon_days=5)
+    [row] = scoring.ranking_table(conn, ["1w"])
+    assert (row["runs"], row["independent"]) == (12, 2)
+
+
+def test_ranking_is_empty_without_results(conn):
+    assert scoring.ranking_table(conn, ["1m"]) == [{"horizon": "1m", "runs": 0, "independent": 0}]

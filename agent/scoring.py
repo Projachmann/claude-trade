@@ -12,6 +12,9 @@ Special cases (ticker has no price at the end): never dropped silently.
 
 Scores: Brier score (mean of (probability - outcome)^2, lower is better) per horizon, against
 always predicting the base rate known at the time of each prediction.
+
+Ranking score: did the tickers Claude rated higher also return more? Unlike Brier it uses the size of
+the returns, not only beat / did not beat. Computed within each run, then averaged over runs.
 """
 from __future__ import annotations
 
@@ -19,14 +22,18 @@ import logging
 import sqlite3
 from collections import defaultdict
 from datetime import date, datetime, timedelta
+from statistics import mean
 
 from . import predictions as preds
 from .alpaca import AlpacaError
 from .market import SIP_DELAY, Session, bar_date
+from .screener import percentile_ranks
 
 log = logging.getLogger(__name__)
 
 VOID_AFTER_SESSIONS = 10
+RANKING_TOP = 5
+RANKING_MIN_TICKERS = 10     # fewer resolved tickers in a run say nothing about a ranking
 APPROX = "approximate: raw prices, dividends ignored"
 
 
@@ -190,7 +197,7 @@ def _resolve_special(conn, prices: Prices, sessions, row, ref: Session, end: Ses
 def scored_rows(conn: sqlite3.Connection, horizon: str | None = None) -> list[sqlite3.Row]:
     """Predictions with their latest non-void outcome, oldest first."""
     sql = """SELECT p.id, p.created_at, p.horizon, p.symbol, p.candidate_group, p.prob_raw, p.prob_adjusted,
-                    o.beat, o.resolved_at
+                    p.horizon_days, o.beat, o.resolved_at, o.symbol_return, o.spy_return
              FROM predictions p
              JOIN prediction_outcomes o ON o.id = (SELECT MAX(id) FROM prediction_outcomes WHERE prediction_id = p.id)
              WHERE o.status != 'void'"""
@@ -231,6 +238,48 @@ def brier_table(conn: sqlite3.Connection, horizons: list[str], groups: tuple[str
             "skill_raw": 1 - b_raw / b_base if b_base else None,
             "skill_adjusted": 1 - b_adj / b_base if b_base else None,
         })
+    return table
+
+
+def rank_correlation(xs: list[float], ys: list[float]) -> float:
+    """Spearman: +1 = same order, 0 = unrelated, -1 = reversed. 0 if either side is all ties."""
+    def ranks(values):
+        by_index = percentile_ranks(dict(enumerate(values)))
+        return [by_index[i] for i in range(len(values))]
+
+    rx, ry = ranks(xs), ranks(ys)
+    mx, my = mean(rx), mean(ry)
+    cov = sum((a - mx) * (b - my) for a, b in zip(rx, ry))
+    var = sum((a - mx) ** 2 for a in rx) * sum((b - my) ** 2 for b in ry)
+    return cov / var ** 0.5 if var else 0.0
+
+
+def ranking_table(conn: sqlite3.Connection, horizons: list[str]) -> list[dict]:
+    """Per horizon, averaged over runs: the rank correlation between Claude's raw probability and the
+    return relative to SPY, and how much more the 5 highest-rated tickers returned than the rest.
+    `independent` is roughly how many non-overlapping periods the runs cover."""
+    table = []
+    for h in horizons:
+        runs: dict[str, list[sqlite3.Row]] = defaultdict(list)
+        for r in scored_rows(conn, h):
+            if r["symbol_return"] is not None and r["spy_return"] is not None:
+                runs[r["created_at"]].append(r)      # one run saves all its predictions with one timestamp
+        corrs, spreads, days = [], [], 1
+        for rows in runs.values():
+            if len(rows) < RANKING_MIN_TICKERS:
+                continue
+            days = rows[0]["horizon_days"]
+            pairs = sorted(((r["prob_raw"], r["symbol_return"] - r["spy_return"], r["symbol"]) for r in rows),
+                           key=lambda x: (-x[0], x[2]))
+            excess = [e for _, e, _ in pairs]
+            corrs.append(rank_correlation([p for p, _, _ in pairs], excess))
+            spreads.append(mean(excess[:RANKING_TOP]) - mean(excess[RANKING_TOP:]))
+        if not corrs:
+            table.append({"horizon": h, "runs": 0, "independent": 0})
+            continue
+        table.append({"horizon": h, "runs": len(corrs), "independent": max(1, len(corrs) // days),
+                      "correlation": mean(corrs), "spread": mean(spreads),
+                      "positive": sum(c > 0 for c in corrs) / len(corrs)})
     return table
 
 

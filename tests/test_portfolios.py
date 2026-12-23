@@ -85,7 +85,7 @@ def buy(conn, portfolio, symbol, price=100.0, notional=19.99, horizon="1w", trad
 
 def test_start_is_once(conn):
     assert pf.start(conn, "2026-12-30", 100.0) == []
-    assert [pf.cash(conn, p) for p in pf.PORTFOLIOS] == [100.0] * 4
+    assert [pf.cash(conn, p) for p in pf.PORTFOLIOS] == [100.0] * 5
 
 
 def test_ledger_is_append_only(conn):
@@ -163,6 +163,66 @@ def test_rules_sell_when_leaving_top5_or_at_horizon_end(conn):
     buy(conn, "B", "STAY", horizon="1m")
     sells = {p.symbol: p.reason for p in pf.plan_rules(conn, inputs(top5=["OLD", "STAY"]), CFG) if p.side == "sell"}
     assert "top 5" in sells["OUT"] and "horizon" in sells["OLD"] and "STAY" not in sells
+
+
+# --- E: Claude's ranking ---------------------------------------------------------------------------------
+
+def month(conn, probs):
+    return [add_prediction(conn, s, "1m", p) for s, p in probs.items()]
+
+
+def test_ranking_buys_highest_rated_even_below_threshold(conn):
+    probs = {"P1": 0.41, "P2": 0.49, "P3": 0.45, "P4": 0.47, "P5": 0.43, "P6": 0.30}
+    plans = pf.plan_ranking(conn, inputs(month(conn, probs)), CFG)
+    assert [(p.portfolio, p.symbol, p.side) for p in plans] == [("E", s, "buy") for s in ("P2", "P4", "P3")]
+    assert all(p.notional == 20.0 and p.horizon == "1m" and p.prediction_id for p in plans)
+    assert plans[0].prob == 0.49
+
+
+def test_ranking_uses_raw_1m_probabilities_only(conn):
+    preds = [add_prediction(conn, "AAA", "1m", raw=0.40, adjusted=0.90), add_prediction(conn, "AAA", "1w", 0.95),
+             add_prediction(conn, "BBB", "1m", raw=0.45, adjusted=0.10), add_prediction(conn, "WEEK", "1w", 0.99)]
+    assert pf.claude_top5(inputs(preds), {}) == ["BBB", "AAA"]
+
+
+def test_ranking_ties_prefer_held_then_1w(conn):
+    preds = month(conn, {s: 0.47 for s in ("T1", "T2", "T3", "T4", "T5", "T6", "T7")})
+    preds += [add_prediction(conn, "T6", "1w", 0.48)]
+    assert pf.claude_top5(inputs(preds), {"T7": 1.0}) == ["T7", "T6", "T1", "T2", "T3"]
+
+
+def test_ranking_sells_what_left_the_top5_or_expired(conn):
+    buy(conn, "E", "OUT", horizon="1m")
+    buy(conn, "E", "GONE", horizon="1m")                              # not rated today
+    buy(conn, "E", "OLD", horizon="1w", trade_date=DATES[DATES.index(TRADE.date) - 5].isoformat())
+    buy(conn, "E", "STAY", horizon="1m")
+    preds = month(conn, {"OUT": 0.30, "OLD": 0.50, "STAY": 0.49, "N1": 0.48, "N2": 0.47, "N3": 0.46})
+    sells = {p.symbol: p.reason for p in pf.plan_ranking(conn, inputs(preds), CFG) if p.side == "sell"}
+    assert set(sells) == {"OUT", "GONE", "OLD"}
+    assert "Claude's top 5" in sells["OUT"] and "horizon" in sells["OLD"]
+
+
+def test_ranking_without_predictions_keeps_unexpired_positions(conn):
+    buy(conn, "E", "OLD", horizon="1w", trade_date=DATES[DATES.index(TRADE.date) - 5].isoformat())
+    buy(conn, "E", "NEW", horizon="1m")
+    assert [(p.symbol, p.side) for p in pf.plan_ranking(conn, inputs(), CFG)] == [("OLD", "sell")]
+
+
+def test_same_list_gives_b_and_e_the_same_trades(conn):
+    seed_market(conn, ["X1", "X2", "X3", "X4"])
+    for p in ("B", "E"):
+        buy(conn, p, "X4", horizon="1m")
+        buy(conn, p, "ZZZ", horizon="1m")
+    day = inputs(month(conn, {"X1": 0.49, "X2": 0.48, "X3": 0.47, "X4": 0.46}), top5=["X1", "X2", "X3", "X4"])
+    trades = [[(p.symbol, p.side, p.notional, p.horizon) for p in plan(conn, day, CFG)]
+              for plan in (pf.plan_rules, pf.plan_ranking)]
+    assert trades[0] == trades[1] and len(trades[0]) == 4             # 1 sell, 3 buys
+
+
+def test_e_does_not_change_the_other_plans_or_claudes_tickers(conn):
+    buy(conn, "E", "EEE", horizon="1m")
+    assert pf.all_holdings(conn) == set()                             # E's holdings are not added to the prompt
+    assert {p.portfolio for p in pf.plan_day(conn, inputs(month(conn, {"AAA": 0.45})), CFG)} == {"A", "E"}
 
 
 # --- C and D: Claude -------------------------------------------------------------------------------------

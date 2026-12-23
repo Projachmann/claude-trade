@@ -47,9 +47,9 @@ agent/
   screener.py    all tickers -> about 20 candidates
   analyst.py     builds the prompt, calls claude -p, validates JSON
   predictions.py validating and saving predictions, reference prices
-  scoring.py     resolves and scores predictions (Brier, calibration table)
+  scoring.py     resolves and scores predictions (Brier, ranking, calibration)
   risk.py        position sizes, limits, edge, price checks
-  portfolios.py  the comparison portfolios A-D (simulated ledger)
+  portfolios.py  the comparison portfolios A-E (simulated ledger)
   trader.py      next-session execution, real D orders, reconciliation
   orders.py      the record of orders sent to Alpaca
   calibration.py maps stated probabilities to observed frequencies
@@ -146,12 +146,13 @@ Run these with the same $100 start, timing, fill rules and cost assumptions:
 - **B - Rules only:** the screener's top picks, no Claude.
 - **C - Claude:** screener plus Claude, without lessons.
 - **D - Claude with lessons:** the same Claude predictions as C, adjusted by calibration and approved lessons.
+- **E - Claude's ranking:** the 5 tickers Claude rates highest, even below the buy threshold (added 2026-12-23).
 
-D is the main portfolio and is sent to Alpaca. A, B and C are simulated in SQLite. Simulate D the same way too, and compare the simulated versions with each other. C and D share one Claude run to save usage, so lessons must work as explicit adjustments after the raw prediction. Save both the raw and adjusted probability.
+D is the main portfolio and is sent to Alpaca. A, B, C and E are simulated in SQLite. Simulate D the same way too, and compare the simulated versions with each other. C and D share one Claude run to save usage, so lessons must work as explicit adjustments after the raw prediction. Save both the raw and adjusted probability.
 
 If the Alpaca paper account cannot be set to $100, keep a virtual $100 ledger and never let orders exceed it. Assume a cost of 0.10% per side until there is better data, because paper fills are optimistic.
 
-**Claude only adds value if C beats B. Learning only adds value if D beats C.**
+**Claude only adds value if C beats B. Learning only adds value if D beats C. Claude only ranks better than plain rules if E beats B.**
 
 ## Learning from mistakes
 
@@ -169,8 +170,9 @@ Each lesson states its rule, evidence, sample size, date and status. A losing tr
 
 Write a short Markdown report with:
 
-- A, B, C and D after costs, with drawdown
+- A, B, C, D and E after costs, with drawdown
 - Brier score against the baseline, per horizon, with sample sizes
+- Ranking skill per horizon
 - A calibration table
 - Trades, skipped days, errors and Claude usage
 - Lessons proposed, activated and retired
@@ -210,7 +212,7 @@ Finish, test and show each step before starting the next:
 - **Virtual ledger.** The Alpaca paper account is set to $100, and the $100 virtual ledger is kept anyway as a second check.
 - **Deployment.** Public GitHub repo. fivepi runs from a clone and pulls the newest code before each job.
 - **Portfolio B buys only from the screener's top 5**, because its exit rule sells anything outside the top 5.
-- **Fills.** All four portfolios fill at the same live price, about 30 minutes after the open, minus 0.10% per side. D's real Alpaca orders are capped by the lower of Alpaca's cash and the $100 virtual ledger.
+- **Fills.** All portfolios fill at the same live price, about 30 minutes after the open, minus 0.10% per side. D's real Alpaca orders are capped by the lower of Alpaca's cash and the $100 virtual ledger.
 - **Reconciliation.** If Alpaca's positions differ from our order records, the code writes the STOP file itself.
 - **Lessons never reach Claude.** `lessons.md` is a readable copy for the owner, not prompt input, so C stays "Claude without lessons". D's probability = raw -> calibration -> active lessons, applied in code. Each prediction records its calibrated value and the lessons applied (`prediction_adjustments`).
 - **Calibration** starts per horizon at 100 resolved predictions from 20 dates; buckets of 0.1, shrunk toward the stated probability (pseudo-count 20).
@@ -218,10 +220,12 @@ Finish, test and show each step before starting the next:
 - **Reference and end prices** are opening prices: the open of the first session after the prediction, and the open N sessions later. A tie with SPY counts as not beating it. Predictions on SPY itself are rejected.
 - **Alerts go only to wins and losses** of closed D positions. The weekly report is a file, not an alert.
 - **Weekly report verdicts** need 120 trading days (portfolios) and 300 resolved predictions across 40 dates (skill); below that it says "too little data".
+- **Portfolio E (Claude's ranking).** Holds the 5 tickers with the highest raw 1m probabilities, however low. Reason: Claude's probabilities rarely reach 0.58, so C may sit in cash and C against B would mostly compare cash with stocks. E runs the same code as B (`plan_top5`): same horizon, sizing, limits and exits. Ties go to names already held, then the higher 1w probability. A holding Claude did not rate that day is sold; on a day without predictions only expired positions are sold. E's holdings are not added to Claude's candidates, so A-D are unaffected. E is never sent to Alpaca.
+- **Ranking score.** Within each run: the Spearman correlation between Claude's raw probability and the return relative to SPY, and the return of the top 5 minus the rest. Averaged over runs with at least 10 resolved tickers. A horizon needs 40 independent (non-overlapping) periods before the report reads anything into it.
 
 ## Current state (updated 2026-12-23)
 
-All nine build steps are done and tested (279 tests, run on the laptop and on fivepi). The agent runs unattended.
+All nine build steps are done and tested (291 tests on the laptop). The agent runs unattended.
 
 **On fivepi:** the code lives in `~/claude-trade` (a clone of the public repo) with its own `.venv`. `.env` there holds the Alpaca paper keys, `CLAUDE_CODE_OAUTH_TOKEN` and `NTFY_TOPIC` (never put the topic in this public repo). Claude Code is installed in `~/.local/bin/claude`. Reach the Pi with `ssh jach@fivepi.local` on the home network.
 
