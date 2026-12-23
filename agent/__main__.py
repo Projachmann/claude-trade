@@ -81,15 +81,19 @@ def cmd_order(settings, log, args) -> int:
     cid = make_client_order_id(trade_date, "manual", symbol, side)
 
     log.info("plan: %s $%.2f of %s, market/day, client_order_id=%s", side, notional, symbol, cid)
-    log.info("last IEX trade %s at %s; market open now: %s (closed -> queued for next open %s)",
-             trade.get("p"), trade.get("t"), clock["is_open"], clock["next_open"])
+    log.info("last IEX trade %s at %s", trade.get("p"), trade.get("t"))
+    if clock["is_open"]:
+        log.info("market is open: the order fills now")
+    else:
+        log.info("market is closed: Alpaca queues the order for the next open, %s", clock["next_open"])
     if args.dry_run:
         log.info("dry run: nothing sent")
         return 0
 
     conn = db.connect(settings.db_path)
-    if not orders.record_planned(conn, client_order_id=cid, trade_date=trade_date, portfolio="manual",
-                                 symbol=symbol, side=side, notional=notional, reason="manual test order"):
+    is_new = orders.record_planned(conn, client_order_id=cid, trade_date=trade_date, portfolio="manual",
+                                   symbol=symbol, side=side, notional=notional, reason="manual test order")
+    if not is_new:
         log.info("order %s already recorded today; checking Alpaca instead of resending", cid)
     try:
         order = client.submit_order(symbol=symbol, side=side, notional=notional, client_order_id=cid)
@@ -98,7 +102,7 @@ def cmd_order(settings, log, args) -> int:
         log.error("order failed: %s", e)
         return 1
     orders.record_alpaca_order(conn, order)
-    log.info("sent: alpaca id=%s status=%s", order["id"], order["status"])
+    log.info("%s: alpaca id=%s status=%s", "sent" if is_new else "existing order", order["id"], order["status"])
     return 0
 
 
