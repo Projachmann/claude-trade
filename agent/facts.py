@@ -23,7 +23,9 @@ SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik:010d}.json"
 FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
 PAUSE_S = 0.15              # the SEC allows 10 requests per second
 STALE_DAYS = 250            # older figures are not shown as if they were current
-REVENUE = ("RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues", "RevenuesNetOfInterestExpense",
+REPORT_FORMS = ("10-K", "10-Q", "20-F", "40-F")     # other papers repeat figures, sometimes 1000 times too large
+# Totals first: for insurers and banks, "revenue from contracts" is only a small part.
+REVENUE = ("Revenues", "RevenuesNetOfInterestExpense", "RevenueFromContractWithCustomerExcludingAssessedTax",
            "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueNet")
 TAKEOVER_FORMS = ("SC 14D9", "SC14D9C", "SC TO-T", "SC TO-C", "DEFM14A", "PREM14A")
 SHOWN_FORMS = ("8-K", "10-Q", "10-K", "S-3", "S-1", "424B5") + TAKEOVER_FORMS
@@ -31,7 +33,7 @@ SHOWN_FORMS = ("8-K", "10-Q", "10-K", "S-3", "S-1", "424B5") + TAKEOVER_FORMS
 
 def _rows(facts: dict, tag: str, unit: str, as_of: str) -> list[dict]:
     rows = facts.get("facts", {}).get("us-gaap", {}).get(tag, {}).get("units", {}).get(unit, [])
-    return [r for r in rows if r.get("filed", "9999") <= as_of]
+    return [r for r in rows if r.get("filed", "9999") <= as_of and r.get("form", "").startswith(REPORT_FORMS)]
 
 
 def _days(row: dict) -> int:
@@ -76,7 +78,7 @@ def _fresh(row: dict | None, as_of: str) -> bool:
 def summarize(company_facts: dict, submissions: dict, close: float | None, as_of: str) -> str:
     """The readable line for one company."""
     parts = []
-    # Companies switch tags over the years: use the one with the newest figures.
+    # Companies switch tags over the years: use the one with the newest figures (on a tie, the first).
     revenue = max((_rows(company_facts, t, "USD", as_of) for t in REVENUE),
                   key=lambda rows: max((r["end"] for r in rows), default=""))
     income = _rows(company_facts, "NetIncomeLoss", "USD", as_of)

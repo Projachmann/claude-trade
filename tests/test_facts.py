@@ -5,8 +5,9 @@ from agent import db, facts
 AS_OF = "2026-12-23"
 
 
-def row(start, end, val, filed):
-    return {"start": start, "end": end, "val": val, "filed": filed} if start else {"end": end, "val": val, "filed": filed}
+def row(start, end, val, filed, form="10-Q"):
+    r = {"end": end, "val": val, "filed": filed, "form": form}
+    return {"start": start, **r} if start else r
 
 
 def company():
@@ -38,6 +39,20 @@ def test_figures_are_computed_from_filings_known_at_the_time():
     assert "market value about $1.80B, price/sales 2.0, price/earnings 36" in text      # sales 800 + 700 - 600
     assert "cash $100M" in text and "liabilities" not in text
     assert "last results published 2026-11-04" in text and "TAKEOVER" not in text
+
+
+def test_only_official_reports_count():
+    c = company()                                                        # as in FENC's 2026 proxy statement
+    c["facts"]["us-gaap"]["NetIncomeLoss"]["units"]["USD"].append(
+        row("2025-01-01", "2025-12-31", -20e9, "2026-04-28", form="DEF 14A"))
+    assert "net income last 12 months $50M" in facts.summarize(c, {}, 36.0, AS_OF)
+
+
+def test_total_revenue_wins_over_contract_revenue():
+    c = company()                                                        # as for MetLife
+    c["facts"]["us-gaap"]["RevenueFromContractWithCustomerExcludingAssessedTax"] = {"units": {"USD": [
+        row("2026-07-01", "2026-09-30", 9e6, "2026-11-04")]}}
+    assert "$250M" in facts.summarize(c, {}, 36.0, AS_OF)
 
 
 def test_takeover_papers_are_flagged_unless_old_or_in_the_future():

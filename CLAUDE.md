@@ -233,15 +233,15 @@ Made together, after a literature check, so that the measurement restarts only o
 - **Takeover targets.** The screener skips a ticker that jumped at least 10% in one day (last 126 days) and has since stayed within 2%: its price is pinned to the offer. Skipped names are logged in `screens.params`.
 - **Three runs, averaged.** `[claude] runs = 3`. The raw probability is the mean, and every single answer is kept in `prediction_samples` so we can test whether averaging helps. At most one failure is retried in total; after that, or at a usage limit, the answers so far are used. No answer at all = day skipped.
 - **Prompt `daily_v2`.** A fixed checklist (six drivers, -2 to +2) before the probabilities, and an explicit request to compare tickers with each other. The checklist is stored in `claude_runs.raw_output` and never traded on.
-- **Company facts from SEC filings** (`facts.py`): only filings dated up to the screened session. Off until `SEC_CONTACT` (an email address, sent only to sec.gov, which requires one) is in `.env`. With facts the prompt version is recorded as `daily_v2+sec`. Switching it on later is a change of inputs: record the date below.
+- **Company facts from SEC filings** (`facts.py`): only filings dated up to the screened session, and figures only from annual and quarterly reports. On since 2026-12-24, before the first period 2 run. Off without `SEC_CONTACT` (an email address, sent only to sec.gov, which requires one) in `.env`. With facts the prompt version is recorded as `daily_v2+sec`. Switching it off or on is a change of inputs: record the date.
 - **Hold buffer.** B and E still buy from their top 5 but sell only what leaves the top 10. Reason: trading costs.
 - **Main yardstick.** Judge Claude mainly on the ranking score. Portfolio gaps of a few percent a year need decades to tell from luck.
 
 ## Current state (updated 2026-12-23)
 
-All nine build steps are done and tested (310 tests on the laptop). The agent runs unattended.
+All nine build steps are done and tested (312 tests on the laptop). The agent runs unattended.
 
-**On fivepi:** the code lives in `~/claude-trade` (a clone of the public repo) with its own `.venv`. `.env` there holds the Alpaca paper keys, `CLAUDE_CODE_OAUTH_TOKEN` and `NTFY_TOPIC`, and optionally `SEC_CONTACT` (never put the topic in this public repo). Claude Code is installed in `~/.local/bin/claude`. Reach the Pi with `ssh jach@fivepi.local` on the home network.
+**On fivepi:** the code lives in `~/claude-trade` (a clone of the public repo) with its own `.venv`. `.env` there holds the Alpaca paper keys, `CLAUDE_CODE_OAUTH_TOKEN` and `NTFY_TOPIC`, and `SEC_CONTACT` (never put the topic in this public repo). Claude Code is installed in `~/.local/bin/claude`. Reach the Pi with `ssh jach@fivepi.local` on the home network.
 
 **Schedule (systemd, see `deploy/README.md`):** every unit pulls the newest code first.
 
