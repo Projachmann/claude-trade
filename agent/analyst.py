@@ -250,7 +250,8 @@ def record_attempt(conn: sqlite3.Connection, attempt: Attempt, *, number: int, t
            VALUES (?, ?, 'daily', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (to_utc_iso(created_at), trading_date, number, model, PROMPT_VERSION, LESSONS_VERSION_RAW,
          to_utc_iso(data_as_of), attempt.status, attempt.exit_code, round(attempt.duration_s, 1),
-         attempt.input_tokens, attempt.output_tokens, note or attempt.error, attempt.raw))
+         attempt.input_tokens, attempt.output_tokens,
+         "; ".join(x for x in (note, attempt.error) if x) or None, attempt.raw))
     conn.commit()
     return cur.lastrowid
 
@@ -276,8 +277,7 @@ def analyze(conn: sqlite3.Connection, *, prompt: str, schema: dict, groups: dict
             except ValidationError as e:
                 attempt.status, attempt.error = "invalid", f"validation: {e}"[:1000]
         run_id = record_attempt(conn, attempt, number=number, trading_date=trading_date, model=claude_cfg["model"],
-                                data_as_of=data_as_of, created_at=finished,
-                                note=note if attempt.status == "ok" else None)
+                                data_as_of=data_as_of, created_at=finished, note=note)
         log.info("claude attempt %d: %s in %.0fs, tokens in=%s out=%s%s", number, attempt.status, attempt.duration_s,
                  attempt.input_tokens, attempt.output_tokens, f" ({attempt.error})" if attempt.error else "")
         if attempt.status == "ok":

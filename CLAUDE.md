@@ -197,6 +197,15 @@ Finish, test and show each step before starting the next:
 - **Alerts.** Phone push notifications (ntfy) when a position is closed, with its profit or loss.
 - **Virtual ledger.** The Alpaca paper account is set to $100, and the $100 virtual ledger is kept anyway as a second check.
 - **Deployment.** Public GitHub repo. fivepi runs from a clone and pulls the newest code before each job.
+- **Portfolio B buys only from the screener's top 5**, because its exit rule sells anything outside the top 5.
+- **Fills.** All four portfolios fill at the same live price, about 30 minutes after the open, minus 0.10% per side. D's real Alpaca orders are capped by the lower of Alpaca's cash and the $100 virtual ledger.
+- **Reconciliation.** If Alpaca's positions differ from our order records, the code writes the STOP file itself.
+
+## Measurement periods
+
+| Period | Starts | Settings |
+|---|---|---|
+| 1 | 2026-12-24 (first session executed) | As in this file on 2026-12-23: prompt `daily_v1`, buy threshold 0.58, sell below 0.50, 0.10% cost per side, model `claude-opus-5-6` |
 
 ## How to work on this project
 

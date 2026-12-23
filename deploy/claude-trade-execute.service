@@ -1,0 +1,12 @@
+[Unit]
+Description=Claude Trade: execute planned trades (simulated A-D, paper orders for D)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=jach
+WorkingDirectory=/home/jach/claude-trade
+ExecStartPre=-/usr/bin/git pull --ff-only -q
+ExecStart=/home/jach/claude-trade/.venv/bin/python -m agent execute
+TimeoutStartSec=900

@@ -1,0 +1,14 @@
+[Unit]
+Description=Claude Trade: after-close job (resolve predictions, ask Claude, plan the next session)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=jach
+WorkingDirectory=/home/jach/claude-trade
+# Always run the newest code from GitHub; if the pull fails (offline), run what is there.
+ExecStartPre=-/usr/bin/git pull --ff-only -q
+ExecStart=/home/jach/claude-trade/.venv/bin/python -m agent daily
+TimeoutStartSec=3600
+Nice=10

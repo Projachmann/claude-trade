@@ -1,0 +1,11 @@
+[Unit]
+Description=Claude Trade: after the US close (16:20 New York time, weekdays)
+
+[Timer]
+# New York time, so US and European clock changes on different dates do not matter.
+# Holidays are handled in code (Alpaca calendar); every job is safe to run twice.
+OnCalendar=Mon..Fri 16:20 America/New_York
+Persistent=true
+
+[Install]
+WantedBy=timers.target

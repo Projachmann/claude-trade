@@ -6,7 +6,7 @@ import sys
 import time
 from datetime import timedelta
 
-from . import analyst, db, market, orders, portfolios, predictions, scoring, screener, trader
+from . import analyst, db, market, notify, orders, portfolios, predictions, scoring, screener, trader
 from .alpaca import AlpacaClient, AlpacaError, OrdersBlocked, make_client_order_id
 from .config import ConfigError, load_settings, stop_file_present
 from .lock import AlreadyRunning, run_lock
@@ -207,6 +207,17 @@ def cmd_analyze(settings, log, args) -> int:
     conn = db.connect(settings.db_path)
     started = utc_now()
     session = market.recent_complete_session(client, started)
+    if not args.no_save and not args.show_prompt:
+        # Safe to run twice: one saved run per session, and no new attempts once the day was skipped.
+        if todays_predictions(conn, session.date.isoformat()):
+            log.info("predictions for %s are already saved; not asking Claude again", session.date)
+            return 0
+        failed = conn.execute("""SELECT COUNT(*) FROM claude_runs WHERE trading_date = ? AND purpose = 'daily'
+                                 AND status != 'ok' AND (error IS NULL OR error NOT LIKE 'no-save%')""",
+                              (session.date.isoformat(),)).fetchone()[0]
+        if failed >= cfg["claude"]["max_retries"] + 1:
+            log.info("%s was already skipped after %d failed attempts; not retrying", session.date, failed)
+            return 1
     holdings = agent_holdings(client, conn)
     screen_id = screener.run_screen(client, conn, cfg, session, holdings)
     # SPY is the benchmark: never asked about (it cannot beat itself).
@@ -336,7 +347,10 @@ def cmd_execute(settings, log, args) -> int:
     today = to_new_york(now).date()
     sessions = market.sessions_between(client, today - timedelta(days=10), today + timedelta(days=500))
     session = next((s for s in sessions if s.date == today), None)
-    if session is None or not (session.open + timedelta(minutes=cfg["risk"]["order_delay_minutes"]) <= now
+    if session is None:
+        log.info("%s is not a trading day: nothing to execute", today)
+        return 0
+    if not (session.open + timedelta(minutes=cfg["risk"]["order_delay_minutes"]) <= now
                                < session.close - timedelta(minutes=5)):
         log.error("not inside today's trading window (open + %d min until 5 min before the close)",
                   cfg["risk"]["order_delay_minutes"])
@@ -355,9 +369,30 @@ def cmd_execute(settings, log, args) -> int:
         print(f"  real skip  {line}")
     for c in report.closed:
         print(f"  closed D {c['symbol']}: {c['return']:+.2%} ({c['reason']})")
+        if not args.dry_run:
+            notify.closed_position(settings.secrets.get("NTFY_TOPIC", ""), c["symbol"], c["return"], c["reason"])
     for line in report.problems:
         log.error("problem: %s", line)
     return 1 if report.problems else 0
+
+
+def cmd_daily(settings, log, args) -> int:
+    """The after-close job: resolve due predictions, ask Claude, plan the next session.
+    Each part is safe to run twice. A failed Claude run does not stop planning (A and B still trade)."""
+    status = 0
+    try:
+        cmd_resolve(settings, log, args)
+    except Exception as e:      # scoring must never block the day's predictions and plans
+        log.exception("resolve failed: %s", e)
+        status = 1
+    analyze_args = argparse.Namespace(no_save=False, show_prompt=False)
+    if cmd_analyze(settings, log, analyze_args) != 0:
+        log.warning("analysis did not produce predictions; planning without them")
+        status = 1
+    plan_args = argparse.Namespace(dry_run=False)
+    if cmd_plan(settings, log, plan_args) != 0:
+        status = 1
+    return status
 
 
 def cmd_portfolios(settings, log, args) -> int:
@@ -378,7 +413,8 @@ def cmd_portfolios(settings, log, args) -> int:
 
 COMMANDS = {"check": cmd_check, "account": cmd_account, "order": cmd_order, "order-status": cmd_order_status,
             "screen": cmd_screen, "resolve": cmd_resolve, "scores": cmd_scores,
-            "analyze": cmd_analyze, "plan": cmd_plan, "execute": cmd_execute, "portfolios": cmd_portfolios}
+            "analyze": cmd_analyze, "plan": cmd_plan, "execute": cmd_execute, "portfolios": cmd_portfolios,
+            "daily": cmd_daily}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -397,6 +433,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("execute", help="in the session: fill A-D (simulated) and send D to Alpaca")
     p.add_argument("--dry-run", action="store_true", help="check prices and show what would happen; send nothing")
     sub.add_parser("portfolios", help="show A-D: equity, cash, drawdown, positions")
+    sub.add_parser("daily", help="after-close job: resolve, analyze, plan (the timer runs this)")
     p = sub.add_parser("order", help="send one small manual paper order")
     p.add_argument("symbol")
     p.add_argument("--side", choices=["buy", "sell"], default="buy")
