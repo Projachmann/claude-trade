@@ -76,3 +76,29 @@ def test_failed_backup_keeps_the_old_ones(stick, database, monkeypatch):
 def test_missing_database_is_an_error(stick, tmp_path):
     with pytest.raises(backup.BackupError, match="does not exist"):
         backup.make_backup(tmp_path / "none.db", stick, "x", 14, "2026-12-24")
+
+
+class Rclone:
+    def __init__(self, fail_on=None):
+        self.calls, self.fail_on = [], fail_on
+
+    def __call__(self, cmd, **kw):
+        self.calls.append(cmd[1:])
+        failed = cmd[1] == self.fail_on
+        return type("R", (), {"returncode": int(failed), "stderr": "quota exceeded" if failed else ""})()
+
+
+def test_upload_copies_checks_then_deletes_only_our_old_files(tmp_path):
+    r, path = Rclone(), tmp_path / "agent-2026-12-24.db.gz"
+    backup.upload(path, "gdrive:ClaudeTrade/backups", 30, runner=r)
+    assert [c[0] for c in r.calls] == ["copy", "check", "delete"]
+    assert r.calls[0][1:] == [str(path), "gdrive:ClaudeTrade/backups"]
+    assert r.calls[2][1:] == ["gdrive:ClaudeTrade/backups", "--min-age", "30d", "--include", "agent-*.db.gz"]
+
+
+@pytest.mark.parametrize("step, calls", [("copy", 1), ("check", 2)])
+def test_nothing_is_deleted_on_drive_if_the_upload_failed(tmp_path, step, calls):
+    r = Rclone(fail_on=step)
+    with pytest.raises(backup.BackupError, match="quota exceeded"):
+        backup.upload(tmp_path / "agent-2026-12-24.db.gz", "gdrive:x", 30, runner=r)
+    assert len(r.calls) == calls

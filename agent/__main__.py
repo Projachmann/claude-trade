@@ -504,7 +504,7 @@ def cmd_portfolios(settings, log, args) -> int:
 
 
 def cmd_backup(settings, log, args) -> int:
-    """Copy the database to the USB stick and delete copies beyond the newest `keep`."""
+    """Copy the database to the USB stick and Google Drive, and delete old copies."""
     cfg = settings.config["backup"]
     try:
         path, deleted = backup.make_backup(settings.db_path, Path(cfg["mount"]), cfg["folder"], cfg["keep"],
@@ -514,6 +514,13 @@ def cmd_backup(settings, log, args) -> int:
         return 1
     log.info("backup written: %s (%.1f MB)%s", path, path.stat().st_size / 1e6,
              f"; deleted {', '.join(deleted)}" if deleted else "")
+    if cfg["drive"]:
+        try:
+            backup.upload(path, cfg["drive"], cfg["drive_keep_days"])
+        except backup.BackupError as e:
+            log.error("the USB copy is fine, but the Google Drive copy failed: %s", e)
+            return 1
+        log.info("copied to %s", cfg["drive"])
     return 0
 
 
@@ -545,7 +552,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--show-prompt", action="store_true", help="print the review prompt and stop")
     sub.add_parser("lessons", help="show all lessons (also writes lessons.md)")
     sub.add_parser("report", help="write the weekly report to reports/<date>.md")
-    sub.add_parser("backup", help="copy the database to the USB stick")
+    sub.add_parser("backup", help="copy the database to the USB stick and Google Drive")
     p = sub.add_parser("order", help="send one small manual paper order")
     p.add_argument("symbol")
     p.add_argument("--side", choices=["buy", "sell"], default="buy")

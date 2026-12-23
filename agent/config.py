@@ -202,6 +202,10 @@ def validate_config(config: dict) -> None:
     if not folder or folder.startswith(("/", "\\")) or ".." in folder:
         raise ConfigError("[backup] folder must be a folder below the mount")
     _require(config, "backup", "keep", int, 1, 1000)
+    drive = _require(config, "backup", "drive", str)
+    if drive and not drive.partition(":")[2].strip("/"):
+        raise ConfigError("[backup] drive must name a folder, like remote:folder")
+    _require(config, "backup", "drive_keep_days", int, 7, 3650)
     _require(config, "calibration", "min_samples", int, 30)
     _require(config, "calibration", "min_dates", int, 10)
     _require(config, "calibration", "pseudo_count", float, 1, 1000)

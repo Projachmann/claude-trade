@@ -57,6 +57,8 @@ min_dates = 20
 pseudo_count = 20              # how strongly thin buckets stay at the stated probability
 
 [backup]
-mount = "/mnt/schoolos"        # the USB stick (shared with SchoolOS); must be mounted, or the backup fails
+mount = "/mnt/usb"             # the USB stick, shared by several projects; must be mounted, or the backup fails
 folder = "claude-trade/backups"  # our own folder on it
-keep = 14                      # daily copies to keep
+keep = 14                      # daily copies to keep on the stick
+drive = "gdrive:ClaudeTrade/backups"  # rclone target for a second copy; "" = off
+drive_keep_days = 30

@@ -2,6 +2,7 @@
 
 - The stick must really be mounted: otherwise the copy would silently land on the SD card itself.
 - The copy is made with SQLite's own backup, checked, and only then given its final name.
+- Then rclone copies it to Google Drive, in case the Pi and the stick are lost together.
 - One file per day (a rerun replaces that day's). Only files named by this module are ever deleted.
 """
 from __future__ import annotations
@@ -11,6 +12,7 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 from pathlib import Path
 
 NAME = re.compile(r"agent-\d{4}-\d{2}-\d{2}\.db\.gz")
@@ -62,3 +64,18 @@ def make_backup(db_path: Path, mount: Path, folder: str, keep: int, day: str) ->
     for p in old:
         p.unlink()
     return final, [p.name for p in old]
+
+
+def upload(path: Path, drive: str, keep_days: int, runner=subprocess.run) -> None:
+    """Copy one backup to `drive` (an rclone target), check it, then delete our own copies that are too old."""
+    def rclone(*args: str) -> None:
+        try:
+            r = runner(["rclone", *args], capture_output=True, text=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise BackupError(f"rclone {args[0]}: {type(e).__name__}") from e
+        if r.returncode != 0:
+            raise BackupError(f"rclone {args[0]} failed: {(r.stderr or '').strip()[-300:]}")
+
+    rclone("copy", str(path), drive)
+    rclone("check", str(path.parent), drive, "--one-way", "--include", path.name)
+    rclone("delete", drive, "--min-age", f"{keep_days}d", "--include", "agent-*.db.gz")

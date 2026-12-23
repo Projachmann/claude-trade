@@ -2,14 +2,14 @@
 Description=Claude Trade: weekend review (test lessons, propose new candidates), then the weekly report
 Wants=network-online.target
 After=network-online.target
+OnFailure=claude-trade-alert@%N.service
 
 [Service]
 Type=oneshot
 User=jach
 WorkingDirectory=/home/jach/claude-trade
 ExecStartPre=-/usr/bin/git pull --ff-only -q
-# The "-" lets the report run even if the review failed.
-ExecStart=-/home/jach/claude-trade/.venv/bin/python -m agent review
-ExecStart=/home/jach/claude-trade/.venv/bin/python -m agent report
+# The report runs even if the review failed; the job counts as failed if either did.
+ExecStart=/bin/sh -c '.venv/bin/python -m agent review; a=$$?; .venv/bin/python -m agent report; b=$$?; exit $$((a || b))'
 TimeoutStartSec=3600
 Nice=10

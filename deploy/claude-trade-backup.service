@@ -1,6 +1,8 @@
 [Unit]
-Description=Claude Trade: copy the database to the USB stick
-RequiresMountsFor=/mnt/schoolos
+Description=Claude Trade: copy the database to the USB stick and Google Drive
+Wants=network-online.target
+After=network-online.target mnt-usb.mount
+OnFailure=claude-trade-alert@%N.service
 
 [Service]
 Type=oneshot

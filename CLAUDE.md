@@ -59,7 +59,7 @@ agent/
   report.py      weekly report
   notify.py      ntfy phone alerts
   db.py          SQLite schema (numbered migrations) and access
-  backup.py      nightly database copy to the USB stick
+  backup.py      nightly database copy to the USB stick and Google Drive
   lock.py, log.py, timeutil.py
 prompts/         daily_v2.md, review_v1.md (versioned; daily_v1.md = period 1)
 deploy/          systemd units and how to install them
@@ -220,7 +220,7 @@ Finish, test and show each step before starting the next:
 - **Calibration** starts per horizon at 100 resolved predictions from 20 dates; buckets of 0.1, shrunk toward the stated probability (pseudo-count 20).
 - **Lesson actions** are either a shift of at most ±0.15 or a shrink toward 0.5. At most 3 proposals per review; the review skips the Claude call below 20 resolved predictions.
 - **Reference and end prices** are opening prices: the open of the first session after the prediction, and the open N sessions later. A tie with SPY counts as not beating it. Predictions on SPY itself are rejected.
-- **Alerts go only to wins and losses** of closed D positions. The weekly report is a file, not an alert.
+- **Alerts** go to wins and losses of closed D positions and, since 2026-12-24, to failed jobs (a crash, a day without predictions, the STOP file, a failed backup). The weekly report is a file, not an alert.
 - **Weekly report verdicts** need 120 trading days (portfolios) and 300 resolved predictions across 40 dates (skill); below that it says "too little data".
 - **Portfolio E (Claude's ranking).** Holds the 5 tickers with the highest raw 1m probabilities, however low. Reason: Claude's probabilities rarely reach 0.58, so C may sit in cash and C against B would mostly compare cash with stocks. E runs the same code as B (`plan_ranked`): same horizon, sizing, limits and exits. Ties go to names already held, then the higher 1w probability. A holding Claude did not rate that day is kept until its horizon ends (the random controls change daily, so selling them would mean a pointless trade the next day). E's holdings are not added to Claude's candidates, so A-D are unaffected. E is never sent to Alpaca.
 - **B's top 5 counts tickers C or D hold** (fixed 2026-12-23, before the first execution). Holdings leave the screener's `rank` because Claude gets them as an extra group, so B would have been forced to sell them. Ranks now cover the whole screen, whoever holds the names (`screener.top_ranked`).
@@ -240,7 +240,7 @@ Made together, after a literature check, so that the measurement restarts only o
 
 ## Current state (updated 2026-12-23)
 
-All nine build steps are done and tested (318 tests on the laptop). The agent runs unattended.
+All nine build steps are done and tested (326 tests on the laptop). The agent runs unattended.
 
 **On fivepi:** the code lives in `~/claude-trade` (a clone of the public repo) with its own `.venv`. `.env` there holds the Alpaca paper keys, `CLAUDE_CODE_OAUTH_TOKEN` and `NTFY_TOPIC`, and `SEC_CONTACT` (never put the topic in this public repo). Claude Code is installed in `~/.local/bin/claude`. Reach the Pi with `ssh jach@fivepi.local` on the home network.
 
@@ -251,7 +251,7 @@ All nine build steps are done and tested (318 tests on the laptop). The agent ru
 | `claude-trade-daily` | Mon-Fri 16:20 New York | `agent daily`: resolve, screen, Claude predictions, plan |
 | `claude-trade-execute` | Mon-Fri 10:00 New York | `agent execute`: price checks, simulated A-D fills, real D orders, reconcile |
 | `claude-trade-review` | Sat 12:00 Berlin | `agent review`, then `agent report` |
-| `claude-trade-backup` | Every night 23:45 Berlin | `agent backup`: database to `/mnt/schoolos/claude-trade/backups` on the USB stick, newest 14 kept. Never touch the SchoolOS folders on that stick |
+| `claude-trade-backup` | Every night 23:45 Berlin | `agent backup`: database to `/mnt/usb/claude-trade/backups` on the USB stick (newest 14) and to Google Drive `ClaudeTrade/backups` (30 days). The stick (label `usb-storage`) is shared: never touch the SchoolOS folders, or its second path `/mnt/schoolos` |
 
 **Commands:** `check`, `account`, `screen`, `analyze [--no-save | --show-prompt]`, `resolve`, `scores`, `plan [--dry-run]`, `execute [--dry-run]`, `portfolios`, `review [--show-prompt]`, `lessons`, `report`, `backup`, `order SYMBOL (--notional X | --all) [--side sell] [--dry-run]`, `order-status ID`.
 

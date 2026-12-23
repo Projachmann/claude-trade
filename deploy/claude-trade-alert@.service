@@ -1,0 +1,10 @@
+[Unit]
+Description=Claude Trade: phone alert, %i failed
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=jach
+ExecStart=/usr/bin/python3 /home/jach/claude-trade/deploy/failure_alert.py %i
+TimeoutStartSec=120
