@@ -6,7 +6,7 @@ import sys
 import time
 from datetime import timedelta
 
-from . import db, market, orders, scoring, screener
+from . import analyst, db, market, orders, predictions, scoring, screener
 from .alpaca import AlpacaClient, AlpacaError, OrdersBlocked, make_client_order_id
 from .config import ConfigError, load_settings, stop_file_present
 from .lock import AlreadyRunning, run_lock
@@ -187,8 +187,64 @@ def cmd_scores(settings, log, args) -> int:
     return 0
 
 
+def cmd_analyze(settings, log, args) -> int:
+    """Screen (if not done yet), ask Claude, validate, and save the predictions. Never places orders."""
+    cfg = settings.config
+    client = make_client(settings)
+    conn = db.connect(settings.db_path)
+    started = utc_now()
+    session = market.recent_complete_session(client, started)
+    holdings = [p["symbol"] for p in client.list_positions()]
+    screen_id = screener.run_screen(client, conn, cfg, session, holdings)
+    # SPY is the benchmark: never asked about (it cannot beat itself).
+    candidates = [c for c in screener.candidates(conn, screen_id) if c["symbol"] != predictions.BENCHMARK]
+    groups = {c["symbol"]: c["candidate_group"] for c in candidates}
+    symbols = list(groups)
+
+    news_start = started - timedelta(days=cfg["claude"]["news_days"])
+    news = client.get_news(symbols, news_start, started, max_items=150) if cfg["claude"]["news_days"] else []
+    template = (settings.root / "prompts" / f"{analyst.PROMPT_VERSION}.md").read_text(encoding="utf-8")
+    horizons = cfg["predictions"]["horizons"]
+    prompt = analyst.build_prompt(
+        template, now=started, session_date=session.date.isoformat(), horizons=horizons,
+        table=analyst.ticker_table(conn, candidates, session.date.isoformat()),
+        holdings=[s for s in holdings if s in groups], news=analyst.news_block(news, symbols))
+    if args.show_prompt:
+        print(prompt)
+        return 0
+    log.info("asking %s about %d tickers x %d horizons (prompt %d chars)", cfg["claude"]["model"], len(symbols),
+             len(horizons), len(prompt))
+    try:
+        run_id, items, finished = analyst.analyze(
+            conn, prompt=prompt, schema=analyst.output_schema(horizons), groups=groups, horizons=horizons,
+            claude_cfg=cfg["claude"], token=settings.secret("CLAUDE_CODE_OAUTH_TOKEN"),
+            trading_date=session.date.isoformat(), data_as_of=started, now=utc_now,
+            note="no-save dry run: predictions not stored" if args.no_save else None)
+    except analyst.AnalystSkipped as e:
+        log.error("day skipped: %s", e)
+        return 1
+
+    print(f"\n{'symbol':7} {'group':9} " + " ".join(f"{h:>5}" for h in horizons) + "  thesis")
+    for sym in symbols:
+        row = {i.horizon: i for i in items if i.symbol == sym}
+        if row:
+            first = next(iter(row.values()))
+            print(f"{sym:7} {groups[sym]:9} " + " ".join(f"{row[h].prob_raw:>5.2f}" for h in horizons)
+                  + f"  {first.reasoning[:110]}")
+    if args.no_save:
+        log.info("--no-save: %d predictions NOT stored (Claude run %d logged)", len(items), run_id)
+        return 0
+    sessions = market.sessions_between(client, session.date, (finished + timedelta(days=3700)).date())
+    ids = predictions.save(conn, claude_run_id=run_id, created_at=finished, data_as_of=started,
+                           model=cfg["claude"]["model"], prompt_version=analyst.PROMPT_VERSION,
+                           lessons_version=analyst.LESSONS_VERSION_RAW, items=items, sessions=sessions)
+    log.info("saved %d predictions (ids %d-%d)", len(ids), ids[0], ids[-1])
+    return 0
+
+
 COMMANDS = {"check": cmd_check, "account": cmd_account, "order": cmd_order, "order-status": cmd_order_status,
-            "screen": cmd_screen, "resolve": cmd_resolve, "scores": cmd_scores}
+            "screen": cmd_screen, "resolve": cmd_resolve, "scores": cmd_scores,
+            "analyze": cmd_analyze}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -199,6 +255,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("screen", help="screen all tickers down to the daily candidates (read-only)")
     sub.add_parser("resolve", help="record reference prices and outcomes of due predictions")
     sub.add_parser("scores", help="print Brier scores and calibration")
+    p = sub.add_parser("analyze", help="ask Claude for today's predictions (never places orders)")
+    p.add_argument("--no-save", action="store_true", help="show the predictions but do not store them")
+    p.add_argument("--show-prompt", action="store_true", help="print the prompt and stop (no Claude call)")
     p = sub.add_parser("order", help="send one small manual paper order")
     p.add_argument("symbol")
     p.add_argument("--side", choices=["buy", "sell"], default="buy")

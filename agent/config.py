@@ -154,6 +154,10 @@ def validate_config(config: dict) -> None:
     _require(config, "claude", "model", str)
     _require(config, "claude", "timeout_seconds", int, 30, 7200)
     _require(config, "claude", "max_retries", int, 0, 1)
+    _require(config, "claude", "binary", str)
+    if _require(config, "claude", "effort", str) not in ("low", "medium", "high", "xhigh", "max"):
+        raise ConfigError("[claude] effort must be low, medium, high, xhigh or max")
+    _require(config, "claude", "news_days", int, 0, 30)
 
     _require(config, "screener", "min_price", float, 0)
     _require(config, "screener", "min_median_dollar_volume", int, 0)
