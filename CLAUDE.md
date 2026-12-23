@@ -238,18 +238,18 @@ Made together, after a literature check, so that the measurement restarts only o
 - **Hold buffer.** B and E still buy from their top 5 but sell only what leaves the top 10. Reason: trading costs.
 - **Main yardstick.** Judge Claude mainly on the ranking score. Portfolio gaps of a few percent a year need decades to tell from luck.
 
-## Current state (updated 2026-12-23)
+## Current state (updated 2026-12-24, before the first trades)
 
-All nine build steps are done and tested (326 tests on the laptop). The agent runs unattended.
+All nine build steps are done and tested (326 tests). The agent runs unattended.
 
-**On fivepi:** the code lives in `~/claude-trade` (a clone of the public repo) with its own `.venv`. `.env` there holds the Alpaca paper keys, `CLAUDE_CODE_OAUTH_TOKEN` and `NTFY_TOPIC`, and `SEC_CONTACT` (never put the topic in this public repo). Claude Code is installed in `~/.local/bin/claude`. Reach the Pi with `ssh jach@fivepi.local` on the home network.
+**On fivepi:** the code lives in `~/claude-trade` (a clone of the public repo) with its own `.venv`. `.env` there holds the Alpaca paper keys, `CLAUDE_CODE_OAUTH_TOKEN`, `NTFY_TOPIC` and `SEC_CONTACT` (never put any of these in this public repo). Claude Code is installed in `~/.local/bin/claude`. Reach the Pi with `ssh jach@fivepi.local` on the home network.
 
 **Schedule (systemd, see `deploy/README.md`):** every unit except the backup pulls the newest code first.
 
 | Timer | When | Runs |
 |---|---|---|
 | `claude-trade-daily` | Mon-Fri 16:20 New York | `agent daily`: resolve, screen, Claude predictions, plan |
-| `claude-trade-execute` | Mon-Fri 10:00 New York | `agent execute`: price checks, simulated A-D fills, real D orders, reconcile |
+| `claude-trade-execute` | Mon-Fri 10:00 New York | `agent execute`: price checks, simulated A-E fills, real D orders, reconcile |
 | `claude-trade-review` | Sat 12:00 Berlin | `agent review`, then `agent report` |
 | `claude-trade-backup` | Every night 23:45 Berlin | `agent backup`: database to `/mnt/usb/claude-trade/backups` on the USB stick (newest 14) and to Google Drive `ClaudeTrade/backups` (30 days). The stick (label `usb-storage`) is shared: never touch the SchoolOS folders, or its second path `/mnt/schoolos` |
 
@@ -259,8 +259,21 @@ All nine build steps are done and tested (326 tests on the laptop). The agent ru
 - 2026-12-23: a manual $1 SPY paper order and its sale tested the order path; both are in the `orders` table as portfolio `manual`, and the account was back at $100.00 cash.
 - 2026-12-23: the first real Claude run (`--no-save`) took 98 s and about 124k input / 11k output tokens. Every short-horizon probability was between 0.41 and 0.50, so nothing reached the 0.58 buy threshold. Expect C and D to trade rarely.
 - 2026-12-23 22:20 Berlin: first automatic run (predictions saved, portfolios started). First execution: 2026-12-24.
+- 2026-12-23, later: E was added to the already planned first session. For 2026-12-24, A buys SPY, B buys CDNA, RPD and MGNI, E buys TGTX, MET and MRNY; C and D buy nothing.
+- 2026-12-23: a trial of three averaged runs took 5 minutes (about 115k input / 12k output tokens each) and hit no usage limit.
+- 2026-12-24: SEC facts, nightly backups (USB and Drive, both restore-tested) and failure alerts went live. The alert chain was confirmed on the owner's phone.
+
+**Next steps**
+- Leave the strategy alone and collect data. Bug fixes are fine; changes to predictions or trading start a new period.
+- Check that the 2026-12-24 runs went well (16:00 and 22:20 Berlin). `/mnt/usb` has not been tested across a reboot yet.
+- After about 2 months: use `prediction_samples` to see whether three averaged runs beat one. If not, go back to one.
+- After about 40 days of scored predictions: ask the owner about **portfolio F**, "Claude with a notebook". Claude reads its track record and tested lessons before predicting, as separate, separately scored runs, so C stays clean. It needs extra Claude runs. The idea comes from Hermes Agent (Nous Research), which itself is not used: it saves notes without testing them, and its docs say Claude Pro logins are not supported.
+- After about 6-12 months: judge Claude's skill, mainly by the ranking score.
 
 **Lessons learned while building**
+- Pushing to `main` puts code live at the next job. Build bigger changes on a branch and try them on the Pi in a separate folder with its own database.
+- If an SSH connection drops, the commands may keep running on the Pi. Check before running them again.
+- SEC data contains errors (a proxy statement had a figure 1000 times too large), so look at real output, not only at tests.
 - `INSERT OR IGNORE` also skips rows that break a CHECK rule. Check for duplicates explicitly instead.
 - `claude setup-token` first shows a login URL; the code from the browser goes back into that terminal, and only then is the long-lived token (`sk-ant-oat01-...`) printed.
 - The Tailscale SSH entry `fivepi` may be unavailable from the laptop; `fivepi.local` works at home.
