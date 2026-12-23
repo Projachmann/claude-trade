@@ -2,11 +2,11 @@
 
 A  Index:             buy and hold SPY.
 B  Rules only:        the screener's top 5 (no Claude). Sells when the horizon (1 month) ends or the
-                      ticker leaves the top 5.
+                      ticker leaves the top 10.
 C  Claude:            Claude's raw probabilities.
 D  Claude + lessons:  the same run, adjusted probabilities. D is also sent to Alpaca (see trader.py).
 E  Claude's ranking:  the 5 tickers with Claude's highest raw 1-month probabilities, however low they
-                      are. Same exit rules as B, so E against B compares only how the 5 are picked.
+                      are. Same rules as B, except that a holding Claude did not rate today is kept.
 
 Planning happens after the close; execution in the next session, ~30 minutes after the open,
 at one live price per symbol shared by all portfolios.
@@ -27,7 +27,8 @@ log = logging.getLogger(__name__)
 
 PORTFOLIOS = ("A", "B", "C", "D", "E")
 INDEX = "SPY"
-B_TOP = 5            # B and E both hold a top 5
+B_TOP = 5            # B and E both buy from a top 5
+HOLD_TOP = 10        # and keep what they own while it is in the top 10 (less pointless trading)
 B_HORIZON = "1m"     # and both use this horizon
 PROB_COLUMN = {"C": "prob_raw", "D": "prob_adjusted"}
 EPS = 1e-9
@@ -139,7 +140,8 @@ class DayInputs:
     as_of: str                                   # the completed session that was analysed
     trade_session: Session                       # the session in which the plans execute
     sessions: list[Session]                      # calendar from as_of onwards (for exit dates)
-    top5: list[str]                              # screener ranks 1-5
+    ranking: list[str]                           # screener ranks 1-10 (B buys the first 5)
+    also_hold: list[str] = field(default_factory=list)   # near-duplicates of those: B may keep, not buy
     predictions: dict[tuple[str, str], sqlite3.Row] = field(default_factory=dict)  # (symbol, horizon) -> row
     skipped: list[tuple[str, str, str]] = field(default_factory=list)   # (portfolio, symbol, reason)
 
@@ -168,21 +170,21 @@ def plan_index(conn, inputs: DayInputs, cfg: dict) -> list[Plan]:
         if notional >= cfg["risk"]["min_order_usd"] else []
 
 
-def plan_top5(conn, portfolio: str, top5: list[str], source: str, inputs: DayInputs, cfg: dict,
+def plan_ranked(conn, portfolio: str, ranking: list[str], keep: set[str], source: str, inputs: DayInputs, cfg: dict,
               preds: dict[str, sqlite3.Row] | None = None) -> list[Plan]:
-    """Hold the names in `top5`: sell what left it or reached its horizon, buy what is missing.
-    B and E share this code, so the only difference between them is who picked the list."""
+    """Buy the first 5 of `ranking`; sell what is no longer in `keep` or reached its horizon.
+    B and E share this code, so the only difference between them is who made the ranking."""
     held, m, plans = positions(conn, portfolio), meta(conn, portfolio), []
     preds = preds or {}
     trade_day = inputs.trade_session.date.isoformat()
     for sym in held:
-        if sym not in top5:
-            plans.append(Plan(portfolio, sym, "sell", f"left {source}'s top 5"))
+        if sym not in keep:
+            plans.append(Plan(portfolio, sym, "sell", f"left {source}'s top {HOLD_TOP}"))
         elif sym in m and m[sym]["exit_due"] <= trade_day:
             plans.append(Plan(portfolio, sym, "sell", f"horizon {m[sym]['horizon']} ended"))
     book = _book(conn, portfolio, inputs.as_of)
     book.positions -= len(plans)   # sold positions free a slot (their cash is not counted until sold)
-    for rank, sym in enumerate(top5, start=1):
+    for rank, sym in enumerate(ranking[:B_TOP], start=1):
         if sym in held:
             continue
         notional, why = risk.size_buy(book, cfg["risk"])
@@ -198,24 +200,25 @@ def plan_top5(conn, portfolio: str, top5: list[str], source: str, inputs: DayInp
 
 
 def plan_rules(conn, inputs: DayInputs, cfg: dict) -> list[Plan]:
-    return plan_top5(conn, "B", inputs.top5, "screener", inputs, cfg)
+    return plan_ranked(conn, "B", inputs.ranking, set(inputs.ranking) | set(inputs.also_hold), "screener", inputs, cfg)
 
 
-def claude_top5(inputs: DayInputs, held: dict[str, float]) -> list[str]:
-    """Claude's 5 highest raw 1-month probabilities. Ties are common (two decimals), so they go to
+def claude_ranking(inputs: DayInputs, held: dict[str, float]) -> list[str]:
+    """Claude's 10 highest raw 1-month probabilities. Ties are common (two decimals), so they go to
     names already held (no pointless trading), then the higher 1-week probability, then the symbol."""
     month = {s: p["prob_raw"] for (s, h), p in inputs.predictions.items() if h == B_HORIZON}
     week = {s: p["prob_raw"] for (s, h), p in inputs.predictions.items() if h == "1w"}
-    return sorted(month, key=lambda s: (-month[s], s not in held, -week.get(s, 0.0), s))[:B_TOP]
+    return sorted(month, key=lambda s: (-month[s], s not in held, -week.get(s, 0.0), s))[:HOLD_TOP]
 
 
 def plan_ranking(conn, inputs: DayInputs, cfg: dict) -> list[Plan]:
     held = positions(conn, "E")
-    top5 = claude_top5(inputs, held)
-    if not top5:              # no Claude run today: there is no new list, so only expired positions are sold
-        top5 = list(held)
+    ranking = claude_ranking(inputs, held)
     preds = {s: p for (s, h), p in inputs.predictions.items() if h == B_HORIZON}
-    return plan_top5(conn, "E", top5, "Claude", inputs, cfg, preds)
+    # Claude is not asked about every holding again (the random controls change daily). Without a new
+    # opinion the 1-month one still stands, so an unrated holding stays until its horizon ends.
+    keep = set(ranking) | (set(held) - set(preds))
+    return plan_ranked(conn, "E", ranking, keep, "Claude", inputs, cfg, preds)
 
 
 def plan_claude(conn, portfolio: str, inputs: DayInputs, cfg: dict) -> list[Plan]:

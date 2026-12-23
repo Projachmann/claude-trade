@@ -22,7 +22,7 @@ _DATA_HOST = "data.alpaca.markets"
 # If any of them is set to something other than the paper URL, we refuse.
 _URL_ENV_VARS = ("APCA_API_BASE_URL", "ALPACA_BASE_URL", "ALPACA_API_BASE_URL", "ALPACA_TRADING_URL")
 
-SECRET_NAMES = ("ALPACA_API_KEY_ID", "ALPACA_API_SECRET_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "NTFY_TOPIC")
+SECRET_NAMES = ("ALPACA_API_KEY_ID", "ALPACA_API_SECRET_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "NTFY_TOPIC", "SEC_CONTACT")
 
 ALLOWED_HORIZONS = {"1d": 1, "1w": 5, "1m": 21, "1y": 252, "5y": 1260, "10y": 2520}  # trading days
 
@@ -154,6 +154,7 @@ def validate_config(config: dict) -> None:
     _require(config, "claude", "model", str)
     _require(config, "claude", "timeout_seconds", int, 30, 7200)
     _require(config, "claude", "max_retries", int, 0, 1)
+    _require(config, "claude", "runs", int, 1, 5)
     _require(config, "claude", "binary", str)
     if _require(config, "claude", "effort", str) not in ("low", "medium", "high", "xhigh", "max"):
         raise ConfigError("[claude] effort must be low, medium, high, xhigh or max")
@@ -165,6 +166,7 @@ def validate_config(config: dict) -> None:
     candidates = _require(config, "screener", "candidates", int, 1, 100)
     _require(config, "screener", "control_count", int, 0, candidates)
     _require(config, "screener", "history_calendar_days", int, 300, 2000)
+    _require(config, "screener", "max_similarity", float, 0.3, 1.0)
     excluded = _require(config, "screener", "exclude_symbols", list)
     if not all(isinstance(s, str) for s in excluded):
         raise ConfigError("[screener] exclude_symbols must be a list of symbols")

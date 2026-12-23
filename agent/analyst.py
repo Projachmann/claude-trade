@@ -21,10 +21,10 @@ import sqlite3
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from statistics import pstdev
+from statistics import mean, pstdev
 from typing import Callable
 
 from .config import ALLOWED_HORIZONS
@@ -33,7 +33,8 @@ from .timeutil import to_utc_iso
 
 log = logging.getLogger(__name__)
 
-PROMPT_VERSION = "daily_v1"
+PROMPT_VERSION = "daily_v2"
+NO_NEW_RUN_AFTER_S = 1800     # start no further run after 30 minutes, so the job always ends in time
 LESSONS_VERSION_RAW = "none"
 MAX_TEXT = {"thesis": 400, "case_against": 400, "main_risk": 200}
 USAGE_LIMIT_MARKERS = ("usage limit", "limit reached", "rate limit", "rate_limit", "quota", "too many requests")
@@ -102,12 +103,13 @@ def news_block(news: list[dict], symbols: list[str], per_symbol: int = 3) -> str
 
 
 def build_prompt(template: str, *, now: datetime, session_date: str, horizons: list[str], table: str,
-                 holdings: list[str], news: str) -> str:
+                 holdings: list[str], news: str, facts: str = "") -> str:
     held = ("Currently held by the agent (give these the same honest analysis; a low probability "
             "means the position will be sold): " + ", ".join(sorted(holdings))) if holdings else \
            "The agent currently holds none of these."
     parts = {"{{NOW}}": to_utc_iso(now), "{{SESSION_DATE}}": session_date, "{{HORIZON_LINES}}": horizon_lines(horizons),
-             "{{TICKER_TABLE}}": table, "{{HOLDINGS}}": held, "{{NEWS}}": news}
+             "{{TICKER_TABLE}}": table, "{{HOLDINGS}}": held, "{{NEWS}}": news,
+             "{{FACTS}}": facts or "(not supplied today: look up what you need)"}
     for key, value in parts.items():
         template = template.replace(key, value)
     if "{{" in template:
@@ -115,8 +117,13 @@ def build_prompt(template: str, *, now: datetime, session_date: str, horizons: l
     return template
 
 
+# Scored -2..+2 by Claude before it gives probabilities. Kept in claude_runs.raw_output, never traded on.
+CHECKLIST = ("valuation", "growth", "financial_health", "price_trend", "news_and_catalysts", "sector_and_macro")
+
+
 def output_schema(horizons: list[str]) -> dict:
     probs = {f"p_{h}": {"type": "number", "minimum": 0, "maximum": 1} for h in horizons}
+    checklist = {name: {"type": "integer", "minimum": -2, "maximum": 2} for name in CHECKLIST}
     ticker = {
         "type": "object",
         "properties": {
@@ -125,9 +132,11 @@ def output_schema(horizons: list[str]) -> dict:
             "case_against": {"type": "string"},
             "main_risk": {"type": "string"},
             "sources": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
+            "checklist": {"type": "object", "properties": checklist, "required": list(CHECKLIST),
+                          "additionalProperties": False},
             **probs,
         },
-        "required": ["symbol", "thesis", "case_against", "main_risk", "sources", *probs],
+        "required": ["symbol", "checklist", "thesis", "case_against", "main_risk", "sources", *probs],
         "additionalProperties": False,
     }
     return {"type": "object",
@@ -263,20 +272,33 @@ def record_attempt(conn: sqlite3.Connection, attempt: Attempt, *, number: int, t
     return cur.lastrowid
 
 
-def call_with_retries(conn: sqlite3.Connection, *, prompt: str, schema: dict, parse: Callable[[dict], object],
-                      claude_cfg: dict, token: str, trading_date: str, data_as_of: datetime,
-                      now: Callable[[], datetime], runner: Callable = subprocess.run, note: str | None = None,
-                      purpose: str = "daily", prompt_version: str = PROMPT_VERSION, tools: str = WEB_TOOLS):
-    """Call Claude with at most `max_retries` retries; return (run id, parse(output), finished at).
+def call_with_retries(conn: sqlite3.Connection, **kw):
+    """Call Claude with at most `max_retries` retries; return (run id, parse(output), finished at)."""
+    return call_repeatedly(conn, runs=1, **kw)[0]
 
-    `parse` raises ValidationError on unusable output, which counts as a failed attempt.
-    Raises AnalystSkipped if no attempt produced valid output. Nothing is invented on failure.
+
+def call_repeatedly(conn: sqlite3.Connection, *, runs: int, prompt: str, schema: dict,
+                    parse: Callable[[dict], object], claude_cfg: dict, token: str, trading_date: str,
+                    data_as_of: datetime, now: Callable[[], datetime], runner: Callable = subprocess.run,
+                    note: str | None = None, purpose: str = "daily", prompt_version: str = PROMPT_VERSION,
+                    tools: str = WEB_TOOLS) -> list[tuple[int, object, datetime]]:
+    """Ask the same question until there are `runs` valid answers: [(run id, parse(output), finished at)].
+
+    `parse` raises ValidationError on unusable output, which counts as a failed attempt. At most
+    `max_retries` failures are retried in total. After that, or once a usage limit is hit, the answers
+    so far are used; with no answer at all it raises AnalystSkipped. Nothing is invented on failure.
     """
+    answers: list[tuple[int, object, datetime]] = []
+    failures, started = 0, time.monotonic()
     cmd = claude_command(os.path.expanduser(claude_cfg["binary"]), claude_cfg["model"], schema, claude_cfg["effort"],
                          tools)
     env = subprocess_env(token)
-    last_error = ""
-    for number in range(1, claude_cfg["max_retries"] + 2):
+    last_error, number = "", 0
+    while len(answers) < runs and failures <= claude_cfg["max_retries"]:
+        if answers and time.monotonic() - started > NO_NEW_RUN_AFTER_S:
+            last_error = "out of time"
+            break
+        number += 1
         attempt = run_claude_once(cmd, prompt, env, claude_cfg["timeout_seconds"], runner)
         finished = now()
         parsed = None
@@ -292,18 +314,48 @@ def call_with_retries(conn: sqlite3.Connection, *, prompt: str, schema: dict, pa
                  attempt.duration_s, attempt.input_tokens, attempt.output_tokens,
                  f" ({attempt.error})" if attempt.error else "")
         if attempt.status == "ok":
-            return run_id, parsed, finished
+            answers.append((run_id, parsed, finished))
+            continue
+        failures += 1
         last_error = attempt.error or attempt.status
-    raise AnalystSkipped(f"no valid answer after {claude_cfg['max_retries'] + 1} attempts: {last_error}")
+        if answers and attempt.status == "usage_limit":
+            break
+    if not answers:
+        raise AnalystSkipped(f"no valid answer after {failures} attempts: {last_error}")
+    if len(answers) < runs:
+        log.warning("only %d of %d Claude runs succeeded; using those (%s)", len(answers), runs, last_error)
+    return answers
+
+
+def average(answers: list[tuple[int, list[PredictionIn], datetime]],
+            adjust: Callable[[str, str, float], float]) -> tuple[list[PredictionIn], list[dict[int, float]]]:
+    """One prediction per ticker and horizon: the mean of the runs that rated it. The words come from the
+    run whose probability is closest to that mean. Also returns each prediction's {run id: probability}."""
+    groups: dict[tuple[str, str], list[tuple[int, PredictionIn]]] = {}
+    for run_id, items, _ in answers:
+        for item in items:
+            groups.setdefault((item.symbol, item.horizon), []).append((run_id, item))
+    merged, samples = [], []
+    for (symbol, horizon), found in groups.items():
+        p = round(mean(i.prob_raw for _, i in found), 4)
+        closest = min((i for _, i in found), key=lambda i: abs(i.prob_raw - p))
+        merged.append(replace(closest, prob_raw=p, prob_adjusted=adjust(symbol, horizon, p)))
+        samples.append({run_id: i.prob_raw for run_id, i in found})
+    return merged, samples
 
 
 def analyze(conn: sqlite3.Connection, *, prompt: str, schema: dict, groups: dict[str, str], horizons: list[str],
             claude_cfg: dict, token: str, trading_date: str, data_as_of: datetime,
             now: Callable[[], datetime], runner: Callable = subprocess.run, note: str | None = None,
             adjust: Callable[[str, str, float], float] = lambda symbol, horizon, p: p,
-            ) -> tuple[int, list[PredictionIn], datetime]:
-    """The daily research run: (run id, validated predictions, finished at). `adjust` makes D's probability."""
-    return call_with_retries(conn, prompt=prompt, schema=schema,
-                             parse=lambda out: to_predictions(out, groups, horizons, adjust),
-                             claude_cfg=claude_cfg, token=token, trading_date=trading_date, data_as_of=data_as_of,
-                             now=now, runner=runner, note=note)
+            prompt_version: str = PROMPT_VERSION,
+            ) -> tuple[int, list[PredictionIn], datetime, list[dict[int, float]]]:
+    """The daily research: asks `runs` times and averages. Returns (last run id, validated predictions,
+    finished at, samples). `adjust` makes D's probability from the average."""
+    answers = call_repeatedly(conn, runs=claude_cfg["runs"], prompt=prompt, schema=schema,
+                              parse=lambda out: to_predictions(out, groups, horizons),
+                              claude_cfg=claude_cfg, token=token, trading_date=trading_date, data_as_of=data_as_of,
+                              now=now, runner=runner, note=note, prompt_version=prompt_version)
+    items, samples = average(answers, adjust)
+    run_id, _, finished = answers[-1]
+    return run_id, validate(items, set(groups), horizons), finished, samples

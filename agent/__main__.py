@@ -6,7 +6,7 @@ import sys
 import time
 from datetime import timedelta
 
-from . import analyst, db, lessons, market, notify, orders, portfolios, predictions, report, review, scoring, screener, trader
+from . import analyst, db, facts, lessons, market, notify, orders, portfolios, predictions, report, review, scoring, screener, trader
 from .alpaca import AlpacaClient, AlpacaError, OrdersBlocked, make_client_order_id
 from .config import ConfigError, load_settings, stop_file_present
 from .lock import AlreadyRunning, run_lock
@@ -236,10 +236,15 @@ def cmd_analyze(settings, log, args) -> int:
     news = client.get_news(symbols, news_start, started, max_items=150) if cfg["claude"]["news_days"] else []
     template = (settings.root / "prompts" / f"{analyst.PROMPT_VERSION}.md").read_text(encoding="utf-8")
     horizons = cfg["predictions"]["horizons"]
+    contact = settings.secrets.get("SEC_CONTACT", "")
+    company_facts = facts.block(conn, symbols, contact, session.date.isoformat())
+    prompt_version = analyst.PROMPT_VERSION + ("+sec" if company_facts else "")   # scored apart if it matters
+    log.info("company facts from SEC filings: %s", "included" if company_facts else "not included")
     prompt = analyst.build_prompt(
         template, now=started, session_date=session.date.isoformat(), horizons=horizons,
         table=analyst.ticker_table(conn, candidates, session.date.isoformat()),
-        holdings=[s for s in holdings if s in groups], news=analyst.news_block(news, symbols))
+        holdings=[s for s in holdings if s in groups], news=analyst.news_block(news, symbols),
+        facts=company_facts)
     if args.show_prompt:
         print(prompt)
         return 0
@@ -251,10 +256,11 @@ def cmd_analyze(settings, log, args) -> int:
     adjuster = lessons.Adjuster(conn, cfg, to_utc_iso(started), contexts, horizons)
     log.info("adjustments for D: %s", adjuster.version)
     try:
-        run_id, items, finished = analyst.analyze(
+        run_id, items, finished, samples = analyst.analyze(
             conn, prompt=prompt, schema=analyst.output_schema(horizons), groups=groups, horizons=horizons,
             claude_cfg=cfg["claude"], token=settings.secret("CLAUDE_CODE_OAUTH_TOKEN"),
             trading_date=session.date.isoformat(), data_as_of=started, now=utc_now, adjust=adjuster,
+            prompt_version=prompt_version,
             note="no-save dry run: predictions not stored" if args.no_save else None)
     except analyst.AnalystSkipped as e:
         log.error("day skipped: %s", e)
@@ -272,8 +278,9 @@ def cmd_analyze(settings, log, args) -> int:
         return 0
     sessions = market.sessions_between(client, session.date, (finished + timedelta(days=3700)).date())
     ids = predictions.save(conn, claude_run_id=run_id, created_at=finished, data_as_of=started,
-                           model=cfg["claude"]["model"], prompt_version=analyst.PROMPT_VERSION,
+                           model=cfg["claude"]["model"], prompt_version=prompt_version,
                            lessons_version=adjuster.version, items=items, sessions=sessions)
+    predictions.save_samples(conn, ids, samples)
     adjuster.record(conn, ids, [(i.symbol, i.horizon) for i in items])
     log.info("saved %d predictions (ids %d-%d)", len(ids), ids[0], ids[-1])
     return 0
@@ -329,9 +336,9 @@ def cmd_plan(settings, log, args) -> int:
     preds = todays_predictions(conn, as_of)
     if not preds:
         log.warning("no saved Claude predictions for %s: C, D and E only sell expired positions today", as_of)
-    top5 = screener.top_ranked(conn, screen["id"], portfolios.B_TOP)
-    inputs = portfolios.DayInputs(as_of=as_of, trade_session=trade_session, sessions=sessions, top5=top5,
-                                  predictions=preds)
+    ranking = screener.top_ranked(conn, screen["id"], portfolios.HOLD_TOP)
+    inputs = portfolios.DayInputs(as_of=as_of, trade_session=trade_session, sessions=sessions, ranking=ranking,
+                                  also_hold=screener.duplicates_of(conn, screen["id"], ranking), predictions=preds)
     plans = portfolios.plan_day(conn, inputs, cfg)
 
     print(f"\nPlans for {trade_session.date} ({'DRY RUN, nothing saved' if args.dry_run else 'saved'}):")

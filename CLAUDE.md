@@ -22,7 +22,7 @@ A paper-trading agent that runs on a Raspberry Pi 5 ("fivepi"). Plain code scree
 | Starting balance | $100 of fake money |
 | Universe | All active, tradable US stocks and ETFs on Alpaca |
 | Drawdown stop | None. The agent keeps trading to collect data |
-| Claude usage | Moderate: one run per trading day, one weekend review |
+| Claude usage | Moderate: three averaged runs per trading day (one until 2026-12-23), one weekend review |
 | Machine | fivepi (Raspberry Pi 5, 64-bit Linux) |
 | Model | `claude-opus-5-6`, set in config |
 | Direction | Long only. No leverage, margin, shorting, options or crypto |
@@ -45,7 +45,8 @@ agent/
   alpaca.py      API client: paging, retries, rate limits, idempotent orders
   market.py      trading sessions from Alpaca's calendar
   screener.py    all tickers -> about 20 candidates
-  analyst.py     builds the prompt, calls claude -p, validates JSON
+  analyst.py     builds the prompt, calls claude -p (3 runs, averaged), validates JSON
+  facts.py       company facts from SEC filings for the prompt (optional)
   predictions.py validating and saving predictions, reference prices
   scoring.py     resolves and scores predictions (Brier, ranking, calibration)
   risk.py        position sizes, limits, edge, price checks
@@ -59,7 +60,7 @@ agent/
   notify.py      ntfy phone alerts
   db.py          SQLite schema (numbered migrations) and access
   lock.py, log.py, timeutil.py
-prompts/         daily_v1.md, review_v1.md (versioned)
+prompts/         daily_v2.md, review_v1.md (versioned; daily_v1.md = period 1)
 deploy/          systemd units and how to install them
 tests/           pytest; Alpaca and Claude are always mocked
 lessons.md       generated on the Pi from the database (gitignored); Claude never reads it
@@ -74,7 +75,7 @@ Take trading days, holidays and early closes from Alpaca's calendar. Compute mar
 
 1. Update daily prices and resolve any predictions that are due.
 2. Screen the universe down to about 20 candidates, plus current holdings.
-3. Make one Claude run that predicts, and argues against each of its own trade ideas.
+3. Ask Claude the same question three times and average. Each run predicts, and argues against each of its own trade ideas.
 4. Validate and save the predictions and planned trades.
 
 **Next session, about 30 minutes after the open**
@@ -206,12 +207,12 @@ Finish, test and show each step before starting the next:
 - **All horizons daily.** Every candidate gets 1d, 1w, 1m, 1y, 5y and 10y predictions once per trading day. Reason: owner's choice, more data.
 - **Selling.** Holdings are always among the candidates, so Claude re-predicts them daily. Code sells a position when the horizon of the prediction that opened it ends, unless a fresh prediction still clears the buy rules, or earlier if the new adjusted probability for that horizon drops below `sell_below` (0.50).
 - **Expected edge.** edge = (2p − 1) × the ticker's median absolute return relative to SPY over that horizon, from past prices only. Trade only if edge > the round-trip cost (2 × `cost_per_side`).
-- **Portfolio B.** Buys the screener's top-ranked picks (not the controls), with the same sizing, limits and timing as D. It sells when the horizon ends, or earlier if the ticker leaves the screener's top 5.
+- **Portfolio B.** Buys the screener's top-ranked picks (not the controls), with the same sizing, limits and timing as D. It sells when the horizon ends, or earlier if the ticker leaves the screener's top 10 (top 5 in period 1).
 - **Control group.** 3 of the ~20 daily candidates are random liquid tickers, with the seed logged, and they are scored separately.
 - **Alerts.** Phone push notifications (ntfy) when a position is closed, with its profit or loss.
 - **Virtual ledger.** The Alpaca paper account is set to $100, and the $100 virtual ledger is kept anyway as a second check.
 - **Deployment.** Public GitHub repo. fivepi runs from a clone and pulls the newest code before each job.
-- **Portfolio B buys only from the screener's top 5**, because its exit rule sells anything outside the top 5.
+- **Portfolio B buys only from the screener's top 5** and sells what leaves the top 10 (top 5 in period 1).
 - **Fills.** All portfolios fill at the same live price, about 30 minutes after the open, minus 0.10% per side. D's real Alpaca orders are capped by the lower of Alpaca's cash and the $100 virtual ledger.
 - **Reconciliation.** If Alpaca's positions differ from our order records, the code writes the STOP file itself.
 - **Lessons never reach Claude.** `lessons.md` is a readable copy for the owner, not prompt input, so C stays "Claude without lessons". D's probability = raw -> calibration -> active lessons, applied in code. Each prediction records its calibrated value and the lessons applied (`prediction_adjustments`).
@@ -220,15 +221,27 @@ Finish, test and show each step before starting the next:
 - **Reference and end prices** are opening prices: the open of the first session after the prediction, and the open N sessions later. A tie with SPY counts as not beating it. Predictions on SPY itself are rejected.
 - **Alerts go only to wins and losses** of closed D positions. The weekly report is a file, not an alert.
 - **Weekly report verdicts** need 120 trading days (portfolios) and 300 resolved predictions across 40 dates (skill); below that it says "too little data".
-- **Portfolio E (Claude's ranking).** Holds the 5 tickers with the highest raw 1m probabilities, however low. Reason: Claude's probabilities rarely reach 0.58, so C may sit in cash and C against B would mostly compare cash with stocks. E runs the same code as B (`plan_top5`): same horizon, sizing, limits and exits. Ties go to names already held, then the higher 1w probability. A holding Claude did not rate that day is sold; on a day without predictions only expired positions are sold. E's holdings are not added to Claude's candidates, so A-D are unaffected. E is never sent to Alpaca.
-- **B's top 5 counts tickers C or D hold** (fixed 2026-12-23, before the first execution). Holdings leave the screener's `rank` because Claude gets them as an extra group, so B would have been forced to sell them. B now uses the 5 best scores of the whole screen (`screener.top_ranked`).
+- **Portfolio E (Claude's ranking).** Holds the 5 tickers with the highest raw 1m probabilities, however low. Reason: Claude's probabilities rarely reach 0.58, so C may sit in cash and C against B would mostly compare cash with stocks. E runs the same code as B (`plan_ranked`): same horizon, sizing, limits and exits. Ties go to names already held, then the higher 1w probability. A holding Claude did not rate that day is kept until its horizon ends (the random controls change daily, so selling them would mean a pointless trade the next day). E's holdings are not added to Claude's candidates, so A-D are unaffected. E is never sent to Alpaca.
+- **B's top 5 counts tickers C or D hold** (fixed 2026-12-23, before the first execution). Holdings leave the screener's `rank` because Claude gets them as an extra group, so B would have been forced to sell them. Ranks now cover the whole screen, whoever holds the names (`screener.top_ranked`).
 - **Ranking score.** Within each run: the Spearman correlation between Claude's raw probability and the return relative to SPY, and the return of the top 5 minus the rest. Averaged over runs with at least 10 resolved tickers. A horizon needs 40 independent (non-overlapping) periods before the report reads anything into it.
+
+## Changes for measurement period 2 (decided 2026-12-23)
+
+Made together, after a literature check, so that the measurement restarts only once.
+
+- **Near-duplicates.** The screener skips a ticker whose daily returns relative to SPY (63 days) correlate above `max_similarity` (0.70) with a better-ranked pick. Reason: on 2026-12-23, 6 of 17 picks were cybersecurity. B may keep, but not buy, such a twin.
+- **Takeover targets.** The screener skips a ticker that jumped at least 10% in one day (last 126 days) and has since stayed within 2%: its price is pinned to the offer. Skipped names are logged in `screens.params`.
+- **Three runs, averaged.** `[claude] runs = 3`. The raw probability is the mean, and every single answer is kept in `prediction_samples` so we can test whether averaging helps. At most one failure is retried in total; after that, or at a usage limit, the answers so far are used. No answer at all = day skipped.
+- **Prompt `daily_v2`.** A fixed checklist (six drivers, -2 to +2) before the probabilities, and an explicit request to compare tickers with each other. The checklist is stored in `claude_runs.raw_output` and never traded on.
+- **Company facts from SEC filings** (`facts.py`): only filings dated up to the screened session. Off until `SEC_CONTACT` (an email address, sent only to sec.gov, which requires one) is in `.env`. With facts the prompt version is recorded as `daily_v2+sec`. Switching it on later is a change of inputs: record the date below.
+- **Hold buffer.** B and E still buy from their top 5 but sell only what leaves the top 10. Reason: trading costs.
+- **Main yardstick.** Judge Claude mainly on the ranking score. Portfolio gaps of a few percent a year need decades to tell from luck.
 
 ## Current state (updated 2026-12-23)
 
-All nine build steps are done and tested (292 tests on the laptop). The agent runs unattended.
+All nine build steps are done and tested (310 tests on the laptop). The agent runs unattended.
 
-**On fivepi:** the code lives in `~/claude-trade` (a clone of the public repo) with its own `.venv`. `.env` there holds the Alpaca paper keys, `CLAUDE_CODE_OAUTH_TOKEN` and `NTFY_TOPIC` (never put the topic in this public repo). Claude Code is installed in `~/.local/bin/claude`. Reach the Pi with `ssh jach@fivepi.local` on the home network.
+**On fivepi:** the code lives in `~/claude-trade` (a clone of the public repo) with its own `.venv`. `.env` there holds the Alpaca paper keys, `CLAUDE_CODE_OAUTH_TOKEN` and `NTFY_TOPIC`, and optionally `SEC_CONTACT` (never put the topic in this public repo). Claude Code is installed in `~/.local/bin/claude`. Reach the Pi with `ssh jach@fivepi.local` on the home network.
 
 **Schedule (systemd, see `deploy/README.md`):** every unit pulls the newest code first.
 
@@ -255,7 +268,8 @@ All nine build steps are done and tested (292 tests on the laptop). The agent ru
 
 | Period | Starts | Settings |
 |---|---|---|
-| 1 | 2026-12-24 (first session executed) | As in this file on 2026-12-23: prompt `daily_v1`, buy threshold 0.58, sell below 0.50, 0.10% cost per side, model `claude-opus-5-6` |
+| 1 | 2026-12-24 (first session executed) | As in this file on 2026-12-23: prompt `daily_v1`, buy threshold 0.58, sell below 0.50, 0.10% cost per side, model `claude-opus-5-6`. Portfolio E and B's holdings fix were added before the first execution |
+| 2 | Predictions made after the 2026-12-24 close | See "Changes for measurement period 2". The portfolios carry on with their period 1 positions |
 
 ## How to work on this project
 

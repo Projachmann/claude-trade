@@ -11,7 +11,12 @@ Steps:
    - momentum:     return from 126 to 21 trading days ago ("6-month momentum, skip last month")
    - trend:        last close relative to its 200-day average
    - volume_ratio: average volume of the last 5 days / last 63 days (unusual volume)
-5. Picks: the top (candidates - control_count) by score, plus control_count random eligible
+5. Going down that ranking, skip (and log):
+   - near-duplicates: daily returns relative to SPY (last 63 days) correlate more than
+     max_similarity with a better-ranked pick, so both would be the same bet twice
+   - takeover targets: a jump of 10% or more in the last 126 days, after which the price has hardly
+     moved. The price is pinned to the offer, so there is little left to win.
+6. Picks: the top (candidates - control_count) that remain, plus control_count random eligible
    tickers (the control group, seed = the date), plus every current holding.
 """
 from __future__ import annotations
@@ -23,7 +28,7 @@ import re
 import sqlite3
 from dataclasses import asdict, dataclass
 from datetime import date, timedelta
-from statistics import mean, median
+from statistics import StatisticsError, correlation, mean, median
 
 from .market import Session, bar_date
 from .timeutil import to_utc_iso, utc_now_iso
@@ -32,6 +37,9 @@ log = logging.getLogger(__name__)
 
 MIN_HISTORY = 200          # trading days of bars needed for the 200-day average
 MOMENTUM_FROM, MOMENTUM_TO = 126, 21
+SIMILARITY_DAYS = 63
+TAKEOVER_LOOKBACK, TAKEOVER_JUMP = 126, 0.10
+TAKEOVER_MAX_RANGE = 0.02  # high-low spread of the closes since the jump (at most the last 10)
 
 # --- leveraged / inverse funds -------------------------------------------------------
 
@@ -133,15 +141,71 @@ def control_seed(as_of: date) -> int:
     return int(as_of.strftime("%Y%m%d"))
 
 
-def pick(eligible: list[Features], holdings: list[str], n_top: int, n_control: int, seed: int):
-    """Returns (top, controls): lists of symbols. Holdings are never counted as either."""
+def looks_like_takeover(closes: list[float]) -> bool:
+    """A big one-day jump, then a price that hardly moves: the usual trace of an agreed buyout."""
+    closes = closes[-TAKEOVER_LOOKBACK - 1:]
+    if len(closes) < 4:
+        return False
+    gains = [b / a - 1 for a, b in zip(closes, closes[1:])]
+    jump = max(range(len(gains)), key=gains.__getitem__)
+    since = closes[jump + 1:][-10:]                    # the jump day's close and what followed
+    return (gains[jump] >= TAKEOVER_JUMP and len(since) >= 3
+            and (max(since) - min(since)) / mean(since) <= TAKEOVER_MAX_RANGE)
+
+
+def relative_returns(closes: dict[date, float], spy: dict[date, float]) -> dict[date, float]:
+    days = sorted(spy)[-SIMILARITY_DAYS - 1:]
+    return {b: closes[b] / closes[a] - spy[b] / spy[a] for a, b in zip(days, days[1:]) if a in closes and b in closes}
+
+
+def similarity(a: dict[date, float], b: dict[date, float]) -> float:
+    """Correlation of two return series over their common days; 0 if there is too little to compare."""
+    days = sorted(a.keys() & b.keys())
+    if len(days) < SIMILARITY_DAYS // 2:
+        return 0.0
+    try:
+        return correlation([a[d] for d in days], [b[d] for d in days])
+    except StatisticsError:      # one of them never moved
+        return 0.0
+
+
+@dataclass
+class Picks:
+    top: list[str]               # for Claude: the best names that are not held already
+    controls: list[str]
+    scores: dict[str, float]
+    ranks: dict[str, int]        # 1 = best, holdings included, so it does not depend on what is held
+    duplicates: dict[str, str]   # skipped name -> the better-ranked name it moves with
+    takeovers: list[str]
+
+
+def pick(eligible: list[Features], holdings: list[str], n_top: int, n_control: int, seed: int,
+         closes: dict[str, dict[date, float]] | None = None, max_similarity: float = 1.0) -> Picks:
+    """`closes` (symbol -> date -> close, SPY included) switches the duplicate and takeover checks on."""
     scores = score(eligible)
-    held = set(holdings)
-    ranked = sorted((s for s in scores if s not in held), key=lambda s: (-scores[s], s))
-    top = ranked[:n_top]
-    rest = sorted(set(ranked) - set(top))
+    held, closes = set(holdings), closes or {}
+    ordered = sorted(scores, key=lambda s: (-scores[s], s))
+    returns: dict[str, dict[date, float]] = {}
+    top, ranks, duplicates, takeovers = [], {}, {}, []
+    for sym in ordered:
+        if len(top) == n_top:
+            break
+        if sym in closes and "SPY" in closes:
+            if looks_like_takeover([c for _, c in sorted(closes[sym].items())]):
+                takeovers.append(sym)
+                continue
+            mine = relative_returns(closes[sym], closes["SPY"])
+            twin = next((s for s in ranks if s in returns and similarity(mine, returns[s]) > max_similarity), None)
+            if twin:
+                duplicates[sym] = twin
+                continue
+            returns[sym] = mine
+        ranks[sym] = len(ranks) + 1
+        if sym not in held:
+            top.append(sym)
+    rest = sorted(set(scores) - held - set(top) - set(duplicates) - set(takeovers))
     controls = random.Random(seed).sample(rest, min(n_control, len(rest)))
-    return top, controls, scores
+    return Picks(top, controls, scores, ranks, duplicates, takeovers)
 
 
 # --- storage and the full run -------------------------------------------------------------
@@ -158,11 +222,16 @@ def candidates(conn: sqlite3.Connection, screen_id: int) -> list[sqlite3.Row]:
 
 
 def top_ranked(conn: sqlite3.Connection, screen_id: int, n: int) -> list[str]:
-    """The n best scores of the whole screen (portfolio B's list), current holdings included. Holdings have
-    no `rank` because Claude gets them as an extra group, but they keep their score. No score = not eligible."""
-    return [r[0] for r in conn.execute(
-        "SELECT symbol FROM screen_candidates WHERE screen_id = ? AND candidate_group IN ('screener', 'holding') "
-        "AND score IS NOT NULL ORDER BY score DESC, symbol LIMIT ?", (screen_id, n))]
+    """The n best names of the whole screen (portfolio B's list), whoever holds them."""
+    return [r[0] for r in conn.execute("SELECT symbol FROM screen_candidates WHERE screen_id = ? AND rank <= ? "
+                                       "ORDER BY rank", (screen_id, n))]
+
+
+def duplicates_of(conn: sqlite3.Connection, screen_id: int, symbols: list[str]) -> list[str]:
+    """Names skipped only because they move with one of `symbols`. If B already holds such a name, it
+    keeps it: swapping two near-identical tickers would only cost money."""
+    params = json.loads(conn.execute("SELECT params FROM screens WHERE id = ?", (screen_id,)).fetchone()[0])
+    return [s for s, twin in params.get("duplicates", {}).items() if twin in symbols]
 
 
 def save_assets(conn: sqlite3.Connection, assets: list[dict]) -> None:
@@ -223,11 +292,16 @@ def run_screen(client, conn: sqlite3.Connection, config: dict, session: Session,
                 and is_liquid(f, cfg["min_price"], cfg["min_median_dollar_volume"])]
     n_control = cfg["control_count"]
     seed = control_seed(as_of)
-    top, controls, scores = pick(eligible, holdings, cfg["candidates"] - n_control, n_control, seed)
+    closes = {s: {bar_date(b): float(b["c"]) for b in bars if bar_date(b) <= as_of} for s, bars in kept_bars.items()}
+    picks = pick(eligible, holdings, cfg["candidates"] - n_control, n_control, seed, closes, cfg["max_similarity"])
     log.info("eligible after price/liquidity filters: %d", len(eligible))
+    log.info("skipped as near-duplicates: %s",
+             ", ".join(f"{s} (moves with {t})" for s, t in picks.duplicates.items()) or "none")
+    log.info("skipped as takeover targets: %s", ", ".join(picks.takeovers) or "none")
 
     params = {k: cfg[k] for k in ("min_price", "min_median_dollar_volume", "volume_lookback_days",
-                                  "candidates", "control_count", "history_calendar_days")}
+                                  "candidates", "control_count", "history_calendar_days", "max_similarity")}
+    params["duplicates"], params["takeovers"] = picks.duplicates, picks.takeovers
     params["rules"] = "score = mean percentile rank of momentum(126->21d), trend(close/sma200), volume(5d/63d)"
     with conn:
         cur = conn.execute(
@@ -236,16 +310,16 @@ def run_screen(client, conn: sqlite3.Connection, config: dict, session: Session,
             (as_of.isoformat(), utc_now_iso(), to_utc_iso(session.close), seed, len(allowed), len(eligible),
              json.dumps(params)))
         screen_id = cur.lastrowid
-        rows = [(s, "screener", rank) for rank, s in enumerate(top, start=1)]
-        rows += [(s, "control", None) for s in controls]
-        rows += [(s, "holding", None) for s in sorted(set(holdings))]
+        rows = [(s, "screener", picks.ranks[s]) for s in picks.top]
+        rows += [(s, "control", None) for s in picks.controls]
+        rows += [(s, "holding", picks.ranks.get(s)) for s in sorted(set(holdings))]
         for symbol, group, rank in rows:
             f = features.get(symbol)
             values = asdict(f) if f else {}
             conn.execute(
                 """INSERT INTO screen_candidates (screen_id, symbol, candidate_group, rank, score, last_close,
                        median_dollar_volume, momentum, trend, volume_ratio) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (screen_id, symbol, group, rank, scores.get(symbol), values.get("last_close"),
+                (screen_id, symbol, group, rank, picks.scores.get(symbol), values.get("last_close"),
                  values.get("median_dollar_volume"), values.get("momentum"), values.get("trend"),
                  values.get("volume_ratio")))
             if symbol in kept_bars:

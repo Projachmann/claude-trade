@@ -340,6 +340,17 @@ MIGRATIONS: list[str] = [
     CREATE INDEX ledger_portfolio ON ledger (portfolio, symbol);
     """
     + _append_only_triggers("ledger"),
+
+    # 7: the separate Claude answers behind an averaged prediction
+    """
+    CREATE TABLE prediction_samples (
+        prediction_id INTEGER NOT NULL REFERENCES predictions (id),
+        claude_run_id INTEGER NOT NULL REFERENCES claude_runs (id),
+        prob          REAL NOT NULL CHECK (prob BETWEEN 0 AND 1),
+        PRIMARY KEY (prediction_id, claude_run_id)
+    );
+    """
+    + _append_only_triggers("prediction_samples"),
 ]
 
 

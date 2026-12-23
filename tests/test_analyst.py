@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 HORIZONS = ["1d", "1w", "1m", "1y", "5y", "10y"]
 GROUPS = {"AAA": "screener", "BBB": "control", "CCC": "holding"}
 NOW = datetime(2026, 12, 23, 22, 0, tzinfo=timezone.utc)
-CFG = {"binary": "claude", "model": "claude-opus-5-6", "effort": "high", "timeout_seconds": 60, "max_retries": 1}
+CFG = {"binary": "claude", "model": "claude-opus-5-6", "effort": "high", "timeout_seconds": 60, "max_retries": 1, "runs": 1}
 
 
 def ticker(symbol, p=0.55, **kw):
@@ -58,10 +58,10 @@ def conn(tmp_path):
     c.close()
 
 
-def run(conn, runner, groups=GROUPS):
+def run(conn, runner, groups=GROUPS, runs=1, **kw):
     return analyst.analyze(conn, prompt="PROMPT", schema=analyst.output_schema(HORIZONS), groups=groups,
-                           horizons=HORIZONS, claude_cfg=CFG, token="oauth-token-xyz", trading_date="2026-12-23",
-                           data_as_of=NOW, now=lambda: NOW, runner=runner)
+                           horizons=HORIZONS, claude_cfg=dict(CFG, runs=runs), token="oauth-token-xyz", trading_date="2026-12-23",
+                           data_as_of=NOW, now=lambda: NOW, runner=runner, **kw)
 
 
 # --- the subprocess call ------------------------------------------------------------------------
@@ -102,14 +102,14 @@ def test_runs_in_empty_temp_dir_with_prompt_on_stdin(conn):
 # --- outcomes of a run ------------------------------------------------------------------------------
 
 def test_good_answer_becomes_predictions_and_is_logged(conn):
-    run_id, items, finished = run(conn, FakeRunner(cli_result(good_output())))
+    run_id, items, finished, samples = run(conn, FakeRunner(cli_result(good_output())))
     assert len(items) == 3 * len(HORIZONS)
     a = [i for i in items if i.symbol == "AAA" and i.horizon == "1w"][0]
     assert (a.prob_raw, a.prob_adjusted, a.candidate_group) == (0.55, 0.55, "screener")
     assert "Against: priced in" in a.reasoning and a.main_risk == "earnings miss"
     row = conn.execute("SELECT * FROM claude_runs WHERE id = ?", (run_id,)).fetchone()
     assert (row["status"], row["input_tokens"], row["output_tokens"]) == ("ok", 150, 300)
-    assert row["prompt_version"] == "daily_v1" and row["lessons_version"] == "none"
+    assert row["prompt_version"] == "daily_v2" and row["lessons_version"] == "none"
 
 
 def test_invalid_then_valid_retries_once(conn):
@@ -133,6 +133,54 @@ def test_two_failures_skip_the_day_without_inventing_anything(conn, first, secon
     assert len(runner.calls) == 2                                    # never more than one retry
     assert [r[0] for r in conn.execute("SELECT status FROM claude_runs")] == [status, status]
     assert conn.execute("SELECT COUNT(*) FROM predictions").fetchone()[0] == 0
+
+
+# --- several runs, averaged ---------------------------------------------------------------------------
+
+def answer(a, b=0.4, **kw):
+    return cli_result(good_output(tickers=[ticker("AAA", a, **kw), ticker("BBB", b)]))
+
+
+def test_three_runs_are_averaged_then_adjusted(conn):
+    runner = FakeRunner(answer(0.40, thesis="low"), answer(0.46, thesis="middle"), answer(0.52, thesis="high"))
+    run_id, items, _, samples = run(conn, runner, runs=3, adjust=lambda s, h, p: p + 0.1)
+    assert len(runner.calls) == 3 and run_id == 3
+    first = items[0]
+    assert (first.symbol, first.prob_raw, first.prob_adjusted) == ("AAA", 0.46, pytest.approx(0.56))
+    assert first.reasoning.startswith("middle")                      # words of the run closest to the mean
+    assert samples[0] == {1: 0.40, 2: 0.46, 3: 0.52} and len(samples) == len(items) == 2 * len(HORIZONS)
+
+
+def test_one_failure_is_retried_and_all_runs_count(conn):
+    runner = FakeRunner(answer(0.4), cli_result(None), answer(0.5), answer(0.6))
+    _, items, _, samples = run(conn, runner, runs=3)
+    assert len(runner.calls) == 4 and items[0].prob_raw == 0.5 and set(samples[0]) == {1, 3, 4}
+
+
+def test_second_failure_uses_the_answers_so_far(conn):
+    runner = FakeRunner(answer(0.4), cli_result(None), cli_result(None))
+    _, items, _, samples = run(conn, runner, runs=3)
+    assert len(runner.calls) == 3 and items[0].prob_raw == 0.4 and samples[0] == {1: 0.4}
+
+
+def test_usage_limit_stops_further_runs_at_once(conn):
+    runner = FakeRunner(answer(0.4), cli_result(is_error=True, result="usage limit reached", code=1))
+    _, items, _, _ = run(conn, runner, runs=3)
+    assert len(runner.calls) == 2 and items[0].prob_raw == 0.4
+
+
+def test_no_new_run_after_the_time_limit(conn, monkeypatch):
+    monkeypatch.setattr(analyst, "NO_NEW_RUN_AFTER_S", -1)
+    runner = FakeRunner(answer(0.4))
+    run(conn, runner, runs=3)
+    assert len(runner.calls) == 1
+
+
+def test_ticker_missing_in_one_run_uses_the_others(conn):
+    only_a = cli_result(good_output(tickers=[ticker("AAA", 0.5)]))
+    _, items, _, samples = run(conn, FakeRunner(answer(0.4, 0.3), only_a), runs=2)
+    b = [(i.prob_raw, s) for i, s in zip(items, samples) if i.symbol == "BBB"]
+    assert b[0] == (0.3, {1: 0.3})
 
 
 # --- validating Claude's JSON -------------------------------------------------------------------------
@@ -168,7 +216,7 @@ def test_adjust_hook_changes_only_the_adjusted_probability():
 # --- the prompt ---------------------------------------------------------------------------------------
 
 def test_prompt_is_complete_and_has_no_lessons():
-    template = (ROOT / "prompts" / "daily_v1.md").read_text(encoding="utf-8")
+    template = (ROOT / "prompts" / "daily_v2.md").read_text(encoding="utf-8")
     prompt = analyst.build_prompt(template, now=NOW, session_date="2026-12-23", horizons=HORIZONS,
                                   table="| AAA | ... |", holdings=["CCC"], news="AAA:\n  - (no headlines)")
     assert "{{" not in prompt
@@ -176,6 +224,8 @@ def test_prompt_is_complete_and_has_no_lessons():
     assert "p_10y: 10 years = 2520 trading days" in prompt
     assert "CCC" in prompt and "| AAA | ... |" in prompt
     assert "lesson" not in prompt.lower()
+    assert "not supplied today" in prompt
+    assert all(name in prompt for name in analyst.CHECKLIST)
 
 
 def test_news_block_cleans_and_limits_headlines():

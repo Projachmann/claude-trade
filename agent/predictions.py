@@ -99,6 +99,13 @@ def due_date(sessions: list[Session], created_at: datetime, horizon_days: int) -
     return (ref.date + timedelta(days=round(horizon_days * 365.25 / 252))).isoformat()
 
 
+def save_samples(conn: sqlite3.Connection, ids: list[int], samples: list[dict[int, float]]) -> None:
+    """The single-run probabilities behind each averaged prediction (to check later if averaging helps)."""
+    with conn:
+        conn.executemany("INSERT INTO prediction_samples (prediction_id, claude_run_id, prob) VALUES (?, ?, ?)",
+                         [(pid, run, p) for pid, sample in zip(ids, samples, strict=True) for run, p in sample.items()])
+
+
 # --- saving ---------------------------------------------------------------------------------
 
 def save(conn: sqlite3.Connection, *, claude_run_id: int | None, created_at: datetime, data_as_of: datetime,

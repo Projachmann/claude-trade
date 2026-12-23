@@ -1,3 +1,5 @@
+import json
+import random
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
@@ -133,7 +135,9 @@ def feats(n):
 
 
 def test_pick_top_controls_and_holdings():
-    top, controls, scores = pick(feats(50), holdings=["S0"], n_top=17, n_control=3, seed=20261222)
+    p = pick(feats(50), holdings=["S0"], n_top=17, n_control=3, seed=20261222)
+    top, controls, scores = p.top, p.controls, p.scores
+    assert p.ranks["S0"] == 1 and p.ranks["S1"] == 2     # ranks count holdings too
     assert top == [f"S{i}" for i in range(1, 18)]        # S0 is a holding, so it is not counted
     assert len(controls) == 3
     assert not set(controls) & set(top) and "S0" not in controls
@@ -141,15 +145,15 @@ def test_pick_top_controls_and_holdings():
 
 
 def test_controls_are_reproducible_and_change_by_date():
-    a = pick(feats(100), [], 17, 3, seed=20261222)[1]
-    b = pick(feats(100), [], 17, 3, seed=20261222)[1]
-    c = pick(feats(100), [], 17, 3, seed=20261223)[1]
+    a = pick(feats(100), [], 17, 3, seed=20261222).controls
+    b = pick(feats(100), [], 17, 3, seed=20261222).controls
+    c = pick(feats(100), [], 17, 3, seed=20261223).controls
     assert a == b and a != c
 
 
 def test_pick_with_tiny_universe():
-    top, controls, _ = pick(feats(5), [], 17, 3, seed=1)
-    assert len(top) == 5 and controls == []
+    p = pick(feats(5), [], 17, 3, seed=1)
+    assert len(p.top) == 5 and p.controls == []
 
 
 # --- sessions ---------------------------------------------------------------------------------
@@ -194,6 +198,7 @@ class FakeClient:
 def config():
     return {"screener": {"min_price": 5.0, "min_median_dollar_volume": 5_000_000, "volume_lookback_days": 20,
                          "candidates": 5, "control_count": 2, "history_calendar_days": 400,
+                         "max_similarity": 1.0,
                          "exclude_symbols": []}}
 
 
@@ -238,3 +243,67 @@ def test_top_ranked_does_not_depend_on_what_other_portfolios_hold(tmp_path):
         results.append(screener.top_ranked(conn, sid, 3))
         conn.close()
     assert results == [["T29", "T28", "T27"]] * 3
+
+
+# --- near-duplicates and takeover targets ---------------------------------------------------------------
+
+DAYS = weekdays(AS_OF, 130)
+
+
+def path(seed, start=100.0, size=0.03, n=130):
+    r = random.Random(seed)
+    out = [start]
+    while len(out) < n:
+        out.append(out[-1] * (1 + r.uniform(-size, size)))
+    return out
+
+
+def by_day(closes):
+    return dict(zip(DAYS[-len(closes):], closes))
+
+
+def test_takeover_pattern():
+    before = path(1, n=120)
+    offer = before[-1] * 1.32
+    assert screener.looks_like_takeover(before + [offer, offer * 1.001, offer * 0.998])            # like CARS
+    assert not screener.looks_like_takeover(before + [offer, offer * 1.001])                        # too soon to tell
+    assert not screener.looks_like_takeover(before + [offer, offer * 1.06, offer * 0.97])           # still moving
+    assert not screener.looks_like_takeover([100 + i * 0.01 for i in range(130)])                   # calm, no jump
+
+
+def test_near_duplicates_and_takeovers_are_skipped_and_logged():
+    a, b = path(1), path(2)
+    pinned = path(3, n=120) + [200.0] * 10
+    closes = {"SPY": by_day([100.0] * 130), "S0": by_day(a), "S1": by_day([x * 0.5 for x in a]),
+              "S2": by_day(pinned), "S3": by_day(b), "S4": by_day(path(4)), "S5": by_day(path(5))}
+    p = pick(feats(6), [], n_top=2, n_control=5, seed=1, closes=closes, max_similarity=0.7)
+    assert p.top == ["S0", "S3"] and p.ranks == {"S0": 1, "S3": 2}
+    assert p.duplicates == {"S1": "S0"} and p.takeovers == ["S2"]
+    assert set(p.controls) == {"S4", "S5"}                            # skipped names are not controls either
+
+
+def test_ranks_do_not_depend_on_holdings_even_with_duplicates():
+    a = path(1)
+    closes = {"SPY": by_day([100.0] * 130), "S0": by_day(a), "S1": by_day(a), **{f"S{i}": by_day(path(i)) for i in (2, 3, 4)}}
+    free = pick(feats(5), [], 2, 0, 1, closes, 0.7).ranks
+    held = pick(feats(5), ["S0", "S1"], 2, 0, 1, closes, 0.7).ranks
+    assert free == {"S0": 1, "S2": 2} and held == {"S0": 1, "S2": 2, "S3": 3}
+
+
+def test_short_common_history_is_not_called_similar():
+    a = path(1)
+    assert screener.similarity(by_day(a[-20:]), by_day(a[-20:])) == 0.0
+
+
+def test_screen_stores_what_it_skipped(tmp_path):
+    conn = db.connect(tmp_path / "t.db")
+    cfg = config()
+    cfg["screener"]["max_similarity"] = 0.7
+    assets, bars = fake_market()
+    bars["T29"] = make_bars([20 * x for x in path(1, start=1, n=125)] + path(1, start=200, n=125))
+    bars["T28"] = make_bars([10 * x for x in path(1, start=1, n=125)] + path(1, start=100, n=125))
+    sid = screener.run_screen(FakeClient(assets, bars), conn, cfg, session(AS_OF), holdings=[])
+    params = json.loads(conn.execute("SELECT params FROM screens").fetchone()[0])
+    [(skipped, twin)] = [(s, t) for s, t in params["duplicates"].items() if {s, t} == {"T28", "T29"}]
+    assert twin in screener.top_ranked(conn, sid, 10) and skipped not in screener.top_ranked(conn, sid, 10)
+    assert skipped in screener.duplicates_of(conn, sid, [twin]) and screener.duplicates_of(conn, sid, ["T01"]) == []

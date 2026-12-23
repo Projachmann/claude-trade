@@ -11,6 +11,7 @@ log_dir = "logs"
 model = "claude-opus-5-6"
 timeout_seconds = 1200         # one daily run may search the web for a while
 max_retries = 1                # retry at most once, then skip the day
+runs = 3                       # ask the same question N times and average the probabilities
 binary = "~/.local/bin/claude" # where the official installer puts the CLI
 effort = "high"                # low, medium, high, xhigh, max
 news_days = 3                  # Alpaca headlines from the last N days go into the prompt
@@ -22,6 +23,7 @@ volume_lookback_days = 20
 candidates = 20                # total names sent to Claude, controls included
 control_count = 3              # random liquid tickers, part of the 20
 history_calendar_days = 400    # bars fetched per screen (enough for a 200-day average)
+max_similarity = 0.70          # skip a ticker that moves this closely with a better-ranked one
 # Leveraged/inverse funds the name rules in screener.py miss. Add symbols here.
 exclude_symbols = []
 

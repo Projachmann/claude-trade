@@ -66,8 +66,8 @@ def add_prediction(conn, symbol, horizon, raw, adjusted=None):
     return conn.execute("SELECT * FROM predictions WHERE id = ?", (cur.lastrowid,)).fetchone()
 
 
-def inputs(preds=(), top5=()):
-    return pf.DayInputs(as_of=AS_OF.isoformat(), trade_session=TRADE, sessions=SESSIONS, top5=list(top5),
+def inputs(preds=(), ranking=(), also_hold=()):
+    return pf.DayInputs(as_of=AS_OF.isoformat(), trade_session=TRADE, sessions=SESSIONS, ranking=list(ranking), also_hold=list(also_hold),
                         predictions={(p["symbol"], p["horizon"]): p for p in preds})
 
 
@@ -152,7 +152,7 @@ def test_index_buys_spy_once(conn):
 # --- B: rules only ------------------------------------------------------------------------------------
 
 def test_rules_buy_top5_with_daily_limit(conn):
-    plans = pf.plan_rules(conn, inputs(top5=["T1", "T2", "T3", "T4", "T5"]), CFG)
+    plans = pf.plan_rules(conn, inputs(ranking=["T1", "T2", "T3", "T4", "T5"]), CFG)
     assert [p.symbol for p in plans] == ["T1", "T2", "T3"]           # at most 3 new per day
     assert all(p.notional == 20.0 for p in plans)
 
@@ -161,8 +161,8 @@ def test_rules_sell_when_leaving_top5_or_at_horizon_end(conn):
     buy(conn, "B", "OUT", horizon="1m")
     buy(conn, "B", "OLD", horizon="1w", trade_date=DATES[DATES.index(TRADE.date) - 5].isoformat())
     buy(conn, "B", "STAY", horizon="1m")
-    sells = {p.symbol: p.reason for p in pf.plan_rules(conn, inputs(top5=["OLD", "STAY"]), CFG) if p.side == "sell"}
-    assert "top 5" in sells["OUT"] and "horizon" in sells["OLD"] and "STAY" not in sells
+    sells = {p.symbol: p.reason for p in pf.plan_rules(conn, inputs(ranking=["OLD", "STAY"]), CFG) if p.side == "sell"}
+    assert "top 10" in sells["OUT"] and "horizon" in sells["OLD"] and "STAY" not in sells
 
 
 # --- E: Claude's ranking ---------------------------------------------------------------------------------
@@ -182,24 +182,25 @@ def test_ranking_buys_highest_rated_even_below_threshold(conn):
 def test_ranking_uses_raw_1m_probabilities_only(conn):
     preds = [add_prediction(conn, "AAA", "1m", raw=0.40, adjusted=0.90), add_prediction(conn, "AAA", "1w", 0.95),
              add_prediction(conn, "BBB", "1m", raw=0.45, adjusted=0.10), add_prediction(conn, "WEEK", "1w", 0.99)]
-    assert pf.claude_top5(inputs(preds), {}) == ["BBB", "AAA"]
+    assert pf.claude_ranking(inputs(preds), {}) == ["BBB", "AAA"]
 
 
 def test_ranking_ties_prefer_held_then_1w(conn):
     preds = month(conn, {s: 0.47 for s in ("T1", "T2", "T3", "T4", "T5", "T6", "T7")})
     preds += [add_prediction(conn, "T6", "1w", 0.48)]
-    assert pf.claude_top5(inputs(preds), {"T7": 1.0}) == ["T7", "T6", "T1", "T2", "T3"]
+    assert pf.claude_ranking(inputs(preds), {"T7": 1.0}) == ["T7", "T6", "T1", "T2", "T3", "T4", "T5"]
 
 
 def test_ranking_sells_what_left_the_top5_or_expired(conn):
     buy(conn, "E", "OUT", horizon="1m")
-    buy(conn, "E", "GONE", horizon="1m")                              # not rated today
+    buy(conn, "E", "UNRATED", horizon="1m")                           # no new opinion: stays
     buy(conn, "E", "OLD", horizon="1w", trade_date=DATES[DATES.index(TRADE.date) - 5].isoformat())
     buy(conn, "E", "STAY", horizon="1m")
-    preds = month(conn, {"OUT": 0.30, "OLD": 0.50, "STAY": 0.49, "N1": 0.48, "N2": 0.47, "N3": 0.46})
+    preds = month(conn, {"OUT": 0.30, "OLD": 0.50, "N1": 0.49, "N2": 0.48, "N3": 0.47, "N4": 0.46, "N5": 0.45, "N6": 0.44,
+                         "N7": 0.43, "N8": 0.42, "STAY": 0.41})
     sells = {p.symbol: p.reason for p in pf.plan_ranking(conn, inputs(preds), CFG) if p.side == "sell"}
-    assert set(sells) == {"OUT", "GONE", "OLD"}
-    assert "Claude's top 5" in sells["OUT"] and "horizon" in sells["OLD"]
+    assert set(sells) == {"OUT", "OLD"}
+    assert "Claude's top 10" in sells["OUT"] and "horizon" in sells["OLD"]
 
 
 def test_ranking_without_predictions_keeps_unexpired_positions(conn):
@@ -212,8 +213,8 @@ def test_same_list_gives_b_and_e_the_same_trades(conn):
     seed_market(conn, ["X1", "X2", "X3", "X4"])
     for p in ("B", "E"):
         buy(conn, p, "X4", horizon="1m")
-        buy(conn, p, "ZZZ", horizon="1m")
-    day = inputs(month(conn, {"X1": 0.49, "X2": 0.48, "X3": 0.47, "X4": 0.46}), top5=["X1", "X2", "X3", "X4"])
+        buy(conn, p, "ZZZ", horizon="1w", trade_date=DATES[DATES.index(TRADE.date) - 5].isoformat())   # expired
+    day = inputs(month(conn, {"X1": 0.49, "X2": 0.48, "X3": 0.47, "X4": 0.46}), ranking=["X1", "X2", "X3", "X4"])
     trades = [[(p.symbol, p.side, p.notional, p.horizon) for p in plan(conn, day, CFG)]
               for plan in (pf.plan_rules, pf.plan_ranking)]
     assert trades[0] == trades[1] and len(trades[0]) == 4             # 1 sell, 3 buys
@@ -223,6 +224,22 @@ def test_e_does_not_change_the_other_plans_or_claudes_tickers(conn):
     buy(conn, "E", "EEE", horizon="1m")
     assert pf.all_holdings(conn) == set()                             # E's holdings are not added to the prompt
     assert {p.portfolio for p in pf.plan_day(conn, inputs(month(conn, {"AAA": 0.45})), CFG)} == {"A", "E"}
+
+
+def test_b_and_e_keep_ranks_6_to_10_but_do_not_buy_them(conn):
+    ten = [f"R{i}" for i in range(1, 11)]
+    for p in ("B", "E"):
+        buy(conn, p, "R9", horizon="1m")
+    day = inputs(month(conn, {s: 0.5 - i / 100 for i, s in enumerate(ten)} | {"R11": 0.1}), ranking=ten)
+    for plan in (pf.plan_rules, pf.plan_ranking):
+        assert [(p.symbol, p.side) for p in plan(conn, day, CFG)] == [("R1", "buy"), ("R2", "buy"), ("R3", "buy")]
+
+
+def test_b_keeps_a_near_duplicate_but_never_buys_it(conn):
+    day = inputs(ranking=["ONE"], also_hold=["TWIN"])
+    assert [p.symbol for p in pf.plan_rules(conn, day, CFG)] == ["ONE"]
+    buy(conn, "B", "TWIN", horizon="1m")
+    assert [(p.symbol, p.side) for p in pf.plan_rules(conn, day, CFG)] == [("ONE", "buy")]
 
 
 # --- C and D: Claude -------------------------------------------------------------------------------------

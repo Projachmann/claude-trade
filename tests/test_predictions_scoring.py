@@ -376,3 +376,15 @@ def test_ranking_counts_overlapping_runs_once(conn):
 
 def test_ranking_is_empty_without_results(conn):
     assert scoring.ranking_table(conn, ["1m"]) == [{"horizon": "1m", "runs": 0, "independent": 0}]
+
+
+def test_samples_are_stored_and_append_only(conn):
+    for i in (1, 2):
+        conn.execute("INSERT INTO claude_runs (id, created_at, trading_date, purpose, model, prompt_version, "
+                     "lessons_version, data_as_of, status) VALUES (?, 't', 'd', 'daily', 'm', 'p', 'l', 't', 'ok')", (i,))
+    add_run(conn, "2026-12-01", [0.45], [0.02])
+    pid = conn.execute("SELECT MAX(id) FROM predictions").fetchone()[0]
+    preds.save_samples(conn, [pid], [{1: 0.4, 2: 0.5}])
+    assert [r[0] for r in conn.execute("SELECT prob FROM prediction_samples ORDER BY claude_run_id")] == [0.4, 0.5]
+    with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+        conn.execute("DELETE FROM prediction_samples")
