@@ -36,22 +36,34 @@ fivepi also runs a finance briefing agent in Docker and EarnApp natively. Do not
 - systemd timers for scheduling.
 - Settings in `config.toml`, secrets in `.env`.
 
-Suggested layout:
+Layout (as built):
 
 ```
 agent/
-  alpaca.py      API client: paging, retries, rate limits
+  __main__.py    command line: python -m agent <command>
+  config.py      config.toml + .env, the paper-only guard, the STOP check
+  alpaca.py      API client: paging, retries, rate limits, idempotent orders
+  market.py      trading sessions from Alpaca's calendar
   screener.py    all tickers -> about 20 candidates
   analyst.py     builds the prompt, calls claude -p, validates JSON
-  risk.py        position sizes and limits
-  portfolios.py  the comparison portfolios
-  scoring.py     resolves and scores predictions
-  review.py      weekend review and lessons
+  predictions.py validating and saving predictions, reference prices
+  scoring.py     resolves and scores predictions (Brier, calibration table)
+  risk.py        position sizes, limits, edge, price checks
+  portfolios.py  the comparison portfolios A-D (simulated ledger)
+  trader.py      next-session execution, real D orders, reconciliation
+  orders.py      the record of orders sent to Alpaca
+  calibration.py maps stated probabilities to observed frequencies
+  lessons.py     lesson rules, life cycle, the D adjuster
+  review.py      weekend review prompt and parsing
   report.py      weekly report
-  db.py          SQLite schema and access
-prompts/         prompt files, versioned
-lessons.md       active lessons, read before each run
-tests/
+  notify.py      ntfy phone alerts
+  db.py          SQLite schema (numbered migrations) and access
+  lock.py, log.py, timeutil.py
+prompts/         daily_v1.md, review_v1.md (versioned)
+deploy/          systemd units and how to install them
+tests/           pytest; Alpaca and Claude are always mocked
+lessons.md       generated on the Pi from the database (gitignored); Claude never reads it
+reports/         weekly reports on the Pi (gitignored)
 ```
 
 ## Daily flow
@@ -200,6 +212,39 @@ Finish, test and show each step before starting the next:
 - **Portfolio B buys only from the screener's top 5**, because its exit rule sells anything outside the top 5.
 - **Fills.** All four portfolios fill at the same live price, about 30 minutes after the open, minus 0.10% per side. D's real Alpaca orders are capped by the lower of Alpaca's cash and the $100 virtual ledger.
 - **Reconciliation.** If Alpaca's positions differ from our order records, the code writes the STOP file itself.
+- **Lessons never reach Claude.** `lessons.md` is a readable copy for the owner, not prompt input, so C stays "Claude without lessons". D's probability = raw -> calibration -> active lessons, applied in code. Each prediction records its calibrated value and the lessons applied (`prediction_adjustments`).
+- **Calibration** starts per horizon at 100 resolved predictions from 20 dates; buckets of 0.1, shrunk toward the stated probability (pseudo-count 20).
+- **Lesson actions** are either a shift of at most ±0.15 or a shrink toward 0.5. At most 3 proposals per review; the review skips the Claude call below 20 resolved predictions.
+- **Reference and end prices** are opening prices: the open of the first session after the prediction, and the open N sessions later. A tie with SPY counts as not beating it. Predictions on SPY itself are rejected.
+- **Alerts go only to wins and losses** of closed D positions. The weekly report is a file, not an alert.
+- **Weekly report verdicts** need 120 trading days (portfolios) and 300 resolved predictions across 40 dates (skill); below that it says "too little data".
+
+## Current state (updated 2026-12-23)
+
+All nine build steps are done and tested (279 tests, run on the laptop and on fivepi). The agent runs unattended.
+
+**On fivepi:** the code lives in `~/claude-trade` (a clone of the public repo) with its own `.venv`. `.env` there holds the Alpaca paper keys, `CLAUDE_CODE_OAUTH_TOKEN` and `NTFY_TOPIC` (never put the topic in this public repo). Claude Code is installed in `~/.local/bin/claude`. Reach the Pi with `ssh jach@fivepi.local` on the home network.
+
+**Schedule (systemd, see `deploy/README.md`):** every unit pulls the newest code first.
+
+| Timer | When | Runs |
+|---|---|---|
+| `claude-trade-daily` | Mon-Fri 16:20 New York | `agent daily`: resolve, screen, Claude predictions, plan |
+| `claude-trade-execute` | Mon-Fri 10:00 New York | `agent execute`: price checks, simulated A-D fills, real D orders, reconcile |
+| `claude-trade-review` | Sat 12:00 Berlin | `agent review`, then `agent report` |
+
+**Commands:** `check`, `account`, `screen`, `analyze [--no-save | --show-prompt]`, `resolve`, `scores`, `plan [--dry-run]`, `execute [--dry-run]`, `portfolios`, `review [--show-prompt]`, `lessons`, `report`, `order SYMBOL (--notional X | --all) [--side sell] [--dry-run]`, `order-status ID`.
+
+**What has happened so far**
+- 2026-12-23: a manual $1 SPY paper order and its sale tested the order path; both are in the `orders` table as portfolio `manual`, and the account was back at $100.00 cash.
+- 2026-12-23: the first real Claude run (`--no-save`) took 98 s and about 124k input / 11k output tokens. Every short-horizon probability was between 0.41 and 0.50, so nothing reached the 0.58 buy threshold. Expect C and D to trade rarely.
+- 2026-12-23 22:20 Berlin: first automatic run (predictions saved, portfolios started). First execution: 2026-12-24.
+
+**Lessons learned while building**
+- `INSERT OR IGNORE` also skips rows that break a CHECK rule. Check for duplicates explicitly instead.
+- `claude setup-token` first shows a login URL; the code from the browser goes back into that terminal, and only then is the long-lived token (`sk-ant-oat01-...`) printed.
+- The Tailscale SSH entry `fivepi` may be unavailable from the laptop; `fivepi.local` works at home.
+- The leveraged/inverse name filter was checked against all ~530 suspicious Alpaca fund names. Add misses to `[screener] exclude_symbols` in `config.toml`.
 
 ## Measurement periods
 
