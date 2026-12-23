@@ -43,5 +43,13 @@ max_price_age_minutes = 30     # older quotes count as stale
 
 [lessons]
 max_active = 15
-min_samples = 30
+min_samples = 30               # resolved, matching predictions made AFTER a lesson was proposed
 min_distinct_dates = 10
+max_shift = 0.15               # largest probability shift one lesson may apply
+max_proposals = 3              # per weekend review
+review_min_resolved = 20       # below this, the weekend review skips the Claude call
+
+[calibration]
+min_samples = 100              # resolved predictions per horizon before calibration is used
+min_dates = 20
+pseudo_count = 20              # how strongly thin buckets stay at the stated probability

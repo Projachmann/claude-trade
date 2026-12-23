@@ -148,10 +148,16 @@ def subprocess_env(token: str, base: dict[str, str] | None = None) -> dict[str, 
     return env
 
 
-def claude_command(binary: str, model: str, schema: dict, effort: str) -> list[str]:
-    return [binary, "-p", "--model", model, "--output-format", "json", "--json-schema", json.dumps(schema),
-            "--tools", "WebSearch,WebFetch", "--allowedTools", "WebSearch,WebFetch",
-            "--permission-mode", "dontAsk", "--no-session-persistence", "--strict-mcp-config", "--effort", effort]
+WEB_TOOLS = "WebSearch,WebFetch"
+
+
+def claude_command(binary: str, model: str, schema: dict, effort: str, tools: str = WEB_TOOLS) -> list[str]:
+    """`tools` is WEB_TOOLS for the daily research run and "" (no tools at all) for the weekend review."""
+    cmd = [binary, "-p", "--model", model, "--output-format", "json", "--json-schema", json.dumps(schema),
+           "--tools", tools]
+    if tools:
+        cmd += ["--allowedTools", tools]
+    return cmd + ["--permission-mode", "dontAsk", "--no-session-persistence", "--strict-mcp-config", "--effort", effort]
 
 
 @dataclass
@@ -243,12 +249,13 @@ def to_predictions(output: dict, groups: dict[str, str], horizons: list[str],
 
 
 def record_attempt(conn: sqlite3.Connection, attempt: Attempt, *, number: int, trading_date: str, model: str,
-                   data_as_of: datetime, created_at: datetime, note: str | None = None) -> int:
+                   data_as_of: datetime, created_at: datetime, note: str | None = None, purpose: str = "daily",
+                   prompt_version: str = PROMPT_VERSION) -> int:
     cur = conn.execute(
         """INSERT INTO claude_runs (created_at, trading_date, purpose, attempt, model, prompt_version, lessons_version,
                data_as_of, status, exit_code, duration_s, input_tokens, output_tokens, error, raw_output)
-           VALUES (?, ?, 'daily', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (to_utc_iso(created_at), trading_date, number, model, PROMPT_VERSION, LESSONS_VERSION_RAW,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (to_utc_iso(created_at), trading_date, purpose, number, model, prompt_version, LESSONS_VERSION_RAW,
          to_utc_iso(data_as_of), attempt.status, attempt.exit_code, round(attempt.duration_s, 1),
          attempt.input_tokens, attempt.output_tokens,
          "; ".join(x for x in (note, attempt.error) if x) or None, attempt.raw))
@@ -256,31 +263,47 @@ def record_attempt(conn: sqlite3.Connection, attempt: Attempt, *, number: int, t
     return cur.lastrowid
 
 
-def analyze(conn: sqlite3.Connection, *, prompt: str, schema: dict, groups: dict[str, str], horizons: list[str],
-            claude_cfg: dict, token: str, trading_date: str, data_as_of: datetime,
-            now: Callable[[], datetime], runner: Callable = subprocess.run,
-            note: str | None = None) -> tuple[int, list[PredictionIn], datetime]:
-    """Call Claude (with at most `max_retries` retries) and return (run id, predictions, finished at).
+def call_with_retries(conn: sqlite3.Connection, *, prompt: str, schema: dict, parse: Callable[[dict], object],
+                      claude_cfg: dict, token: str, trading_date: str, data_as_of: datetime,
+                      now: Callable[[], datetime], runner: Callable = subprocess.run, note: str | None = None,
+                      purpose: str = "daily", prompt_version: str = PROMPT_VERSION, tools: str = WEB_TOOLS):
+    """Call Claude with at most `max_retries` retries; return (run id, parse(output), finished at).
 
+    `parse` raises ValidationError on unusable output, which counts as a failed attempt.
     Raises AnalystSkipped if no attempt produced valid output. Nothing is invented on failure.
     """
-    cmd = claude_command(os.path.expanduser(claude_cfg["binary"]), claude_cfg["model"], schema, claude_cfg["effort"])
+    cmd = claude_command(os.path.expanduser(claude_cfg["binary"]), claude_cfg["model"], schema, claude_cfg["effort"],
+                         tools)
     env = subprocess_env(token)
     last_error = ""
     for number in range(1, claude_cfg["max_retries"] + 2):
         attempt = run_claude_once(cmd, prompt, env, claude_cfg["timeout_seconds"], runner)
         finished = now()
-        items: list[PredictionIn] = []
+        parsed = None
         if attempt.status == "ok":
             try:
-                items = to_predictions(attempt.output, groups, horizons)
+                parsed = parse(attempt.output)
             except ValidationError as e:
                 attempt.status, attempt.error = "invalid", f"validation: {e}"[:1000]
         run_id = record_attempt(conn, attempt, number=number, trading_date=trading_date, model=claude_cfg["model"],
-                                data_as_of=data_as_of, created_at=finished, note=note)
-        log.info("claude attempt %d: %s in %.0fs, tokens in=%s out=%s%s", number, attempt.status, attempt.duration_s,
-                 attempt.input_tokens, attempt.output_tokens, f" ({attempt.error})" if attempt.error else "")
+                                data_as_of=data_as_of, created_at=finished, note=note, purpose=purpose,
+                                prompt_version=prompt_version)
+        log.info("claude %s attempt %d: %s in %.0fs, tokens in=%s out=%s%s", purpose, number, attempt.status,
+                 attempt.duration_s, attempt.input_tokens, attempt.output_tokens,
+                 f" ({attempt.error})" if attempt.error else "")
         if attempt.status == "ok":
-            return run_id, items, finished
+            return run_id, parsed, finished
         last_error = attempt.error or attempt.status
     raise AnalystSkipped(f"no valid answer after {claude_cfg['max_retries'] + 1} attempts: {last_error}")
+
+
+def analyze(conn: sqlite3.Connection, *, prompt: str, schema: dict, groups: dict[str, str], horizons: list[str],
+            claude_cfg: dict, token: str, trading_date: str, data_as_of: datetime,
+            now: Callable[[], datetime], runner: Callable = subprocess.run, note: str | None = None,
+            adjust: Callable[[str, str, float], float] = lambda symbol, horizon, p: p,
+            ) -> tuple[int, list[PredictionIn], datetime]:
+    """The daily research run: (run id, validated predictions, finished at). `adjust` makes D's probability."""
+    return call_with_retries(conn, prompt=prompt, schema=schema,
+                             parse=lambda out: to_predictions(out, groups, horizons, adjust),
+                             claude_cfg=claude_cfg, token=token, trading_date=trading_date, data_as_of=data_as_of,
+                             now=now, runner=runner, note=note)

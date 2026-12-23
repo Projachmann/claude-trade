@@ -8,6 +8,8 @@ logs/
 *.db-*
 *.lock
 STOP
+# generated on the Pi from the database (see agent/lessons.py)
+/lessons.md
 
 # Python
 __pycache__/

@@ -250,6 +250,44 @@ MIGRATIONS: list[str] = [
     );
     """
     + _append_only_triggers("ledger"),
+
+    # 5: lessons, their status history, and how each D probability was adjusted
+    """
+    CREATE TABLE lessons (
+        id            INTEGER PRIMARY KEY,
+        created_at    TEXT NOT NULL,
+        claude_run_id INTEGER REFERENCES claude_runs (id),
+        rule          TEXT NOT NULL,            -- the lesson in words
+        evidence      TEXT NOT NULL,            -- why Claude proposed it
+        conditions    TEXT NOT NULL,            -- JSON: which predictions it applies to
+        action        TEXT NOT NULL,            -- JSON: {"type": "shift"|"shrink", "value": x}
+        past_n        INTEGER NOT NULL,         -- matching resolved predictions when proposed
+        past_dates    INTEGER NOT NULL,
+        status        TEXT NOT NULL CHECK (status IN ('candidate', 'active', 'rejected', 'retired')),
+        status_at     TEXT NOT NULL
+    );
+
+    CREATE TABLE lesson_events (
+        id         INTEGER PRIMARY KEY,
+        lesson_id  INTEGER NOT NULL REFERENCES lessons (id),
+        at         TEXT NOT NULL,
+        status     TEXT NOT NULL,
+        n          INTEGER,
+        dates      INTEGER,
+        brier_without REAL,
+        brier_with    REAL,
+        note       TEXT
+    );
+
+    -- For every prediction: D's probability after calibration (before lessons) and the lessons applied.
+    CREATE TABLE prediction_adjustments (
+        prediction_id INTEGER PRIMARY KEY REFERENCES predictions (id),
+        p_calibrated  REAL NOT NULL CHECK (p_calibrated BETWEEN 0 AND 1),
+        lesson_ids    TEXT NOT NULL DEFAULT '[]'
+    );
+    """
+    + _append_only_triggers("lesson_events")
+    + _append_only_triggers("prediction_adjustments"),
 ]
 
 

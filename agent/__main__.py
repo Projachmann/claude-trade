@@ -6,12 +6,12 @@ import sys
 import time
 from datetime import timedelta
 
-from . import analyst, db, market, notify, orders, portfolios, predictions, scoring, screener, trader
+from . import analyst, db, lessons, market, notify, orders, portfolios, predictions, review, scoring, screener, trader
 from .alpaca import AlpacaClient, AlpacaError, OrdersBlocked, make_client_order_id
 from .config import ConfigError, load_settings, stop_file_present
 from .lock import AlreadyRunning, run_lock
 from .log import setup_logging
-from .timeutil import parse_utc_iso, to_new_york, utc_now
+from .timeutil import parse_utc_iso, to_new_york, to_utc_iso, utc_now
 
 MANUAL_ORDER_MAX_USD = 5.0   # hand-made test orders stay tiny
 
@@ -238,11 +238,16 @@ def cmd_analyze(settings, log, args) -> int:
         return 0
     log.info("asking %s about %d tickers x %d horizons (prompt %d chars)", cfg["claude"]["model"], len(symbols),
              len(horizons), len(prompt))
+    # D's probability = raw -> calibration -> active lessons, all in code (Claude never sees lessons).
+    contexts = {c["symbol"]: {"group": c["candidate_group"], "momentum": c["momentum"], "trend": c["trend"],
+                              "volume_ratio": c["volume_ratio"]} for c in candidates}
+    adjuster = lessons.Adjuster(conn, cfg, to_utc_iso(started), contexts, horizons)
+    log.info("adjustments for D: %s", adjuster.version)
     try:
         run_id, items, finished = analyst.analyze(
             conn, prompt=prompt, schema=analyst.output_schema(horizons), groups=groups, horizons=horizons,
             claude_cfg=cfg["claude"], token=settings.secret("CLAUDE_CODE_OAUTH_TOKEN"),
-            trading_date=session.date.isoformat(), data_as_of=started, now=utc_now,
+            trading_date=session.date.isoformat(), data_as_of=started, now=utc_now, adjust=adjuster,
             note="no-save dry run: predictions not stored" if args.no_save else None)
     except analyst.AnalystSkipped as e:
         log.error("day skipped: %s", e)
@@ -261,7 +266,8 @@ def cmd_analyze(settings, log, args) -> int:
     sessions = market.sessions_between(client, session.date, (finished + timedelta(days=3700)).date())
     ids = predictions.save(conn, claude_run_id=run_id, created_at=finished, data_as_of=started,
                            model=cfg["claude"]["model"], prompt_version=analyst.PROMPT_VERSION,
-                           lessons_version=analyst.LESSONS_VERSION_RAW, items=items, sessions=sessions)
+                           lessons_version=adjuster.version, items=items, sessions=sessions)
+    adjuster.record(conn, ids, [(i.symbol, i.horizon) for i in items])
     log.info("saved %d predictions (ids %d-%d)", len(ids), ids[0], ids[-1])
     return 0
 
@@ -395,6 +401,53 @@ def cmd_daily(settings, log, args) -> int:
     return status
 
 
+def cmd_review(settings, log, args) -> int:
+    """Weekend review: update lesson statuses from new evidence, then (with enough data) ask Claude
+    for new lesson candidates. Writes lessons.md."""
+    cfg = settings.config
+    client = make_client(settings)
+    conn = db.connect(settings.db_path)
+    now = utc_now()
+    resolve_all(client, conn, now)
+    for change in lessons.update_statuses(conn, cfg):
+        log.info("lesson %s", change)
+    status = 0
+    n = review.resolved_count(conn)
+    if n < cfg["lessons"]["review_min_resolved"]:
+        log.info("only %d resolved predictions (< %d): too little data for a review; no Claude call", n,
+                 cfg["lessons"]["review_min_resolved"])
+    else:
+        template = (settings.root / "prompts" / f"{review.PROMPT_VERSION}.md").read_text(encoding="utf-8")
+        prompt = review.build_prompt(template, conn, now=now, horizons=cfg["predictions"]["horizons"], cfg=cfg)
+        if args.show_prompt:
+            print(prompt)
+            return 0
+        lc = cfg["lessons"]
+        session = market.recent_complete_session(client, now)
+        try:
+            run_id, (summary, proposals), _ = analyst.call_with_retries(
+                conn, prompt=prompt, schema=review.output_schema(lc["max_proposals"]),
+                parse=lambda out: review.parse(out, lc["max_proposals"], lc["max_shift"]),
+                claude_cfg=cfg["claude"], token=settings.secret("CLAUDE_CODE_OAUTH_TOKEN"),
+                trading_date=session.date.isoformat(), data_as_of=now, now=utc_now, purpose="review",
+                prompt_version=review.PROMPT_VERSION, tools="")
+            log.info("review summary: %s", summary)
+            for lid in lessons.save_proposals(conn, proposals, run_id):
+                log.info("new candidate lesson #%d", lid)
+        except analyst.AnalystSkipped as e:
+            log.error("review skipped: %s", e)
+            status = 1
+    lessons.write_markdown(conn, settings.root / "lessons.md")
+    return status
+
+
+def cmd_lessons(settings, log, args) -> int:
+    conn = db.connect(settings.db_path)
+    lessons.write_markdown(conn, settings.root / "lessons.md")
+    print((settings.root / "lessons.md").read_text(encoding="utf-8"))
+    return 0
+
+
 def cmd_portfolios(settings, log, args) -> int:
     conn = db.connect(settings.db_path)
     print(f"\n{'pf':3} {'equity':>9} {'cash':>9} {'return':>8} {'drawdown':>9} {'max dd':>8}  positions")
@@ -414,7 +467,7 @@ def cmd_portfolios(settings, log, args) -> int:
 COMMANDS = {"check": cmd_check, "account": cmd_account, "order": cmd_order, "order-status": cmd_order_status,
             "screen": cmd_screen, "resolve": cmd_resolve, "scores": cmd_scores,
             "analyze": cmd_analyze, "plan": cmd_plan, "execute": cmd_execute, "portfolios": cmd_portfolios,
-            "daily": cmd_daily}
+            "daily": cmd_daily, "review": cmd_review, "lessons": cmd_lessons}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -434,6 +487,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dry-run", action="store_true", help="check prices and show what would happen; send nothing")
     sub.add_parser("portfolios", help="show A-D: equity, cash, drawdown, positions")
     sub.add_parser("daily", help="after-close job: resolve, analyze, plan (the timer runs this)")
+    p = sub.add_parser("review", help="weekend review: test lessons, ask Claude for new candidates")
+    p.add_argument("--show-prompt", action="store_true", help="print the review prompt and stop")
+    sub.add_parser("lessons", help="show all lessons (also writes lessons.md)")
     p = sub.add_parser("order", help="send one small manual paper order")
     p.add_argument("symbol")
     p.add_argument("--side", choices=["buy", "sell"], default="buy")

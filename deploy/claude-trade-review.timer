@@ -1,0 +1,9 @@
+[Unit]
+Description=Claude Trade: weekend review, Saturdays 12:00 Berlin time
+
+[Timer]
+OnCalendar=Sat 12:00 Europe/Berlin
+Persistent=true
+
+[Install]
+WantedBy=timers.target

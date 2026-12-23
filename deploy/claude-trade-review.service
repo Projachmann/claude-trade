@@ -1,0 +1,13 @@
+[Unit]
+Description=Claude Trade: weekend review (test lessons, propose new candidates)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=jach
+WorkingDirectory=/home/jach/claude-trade
+ExecStartPre=-/usr/bin/git pull --ff-only -q
+ExecStart=/home/jach/claude-trade/.venv/bin/python -m agent review
+TimeoutStartSec=3600
+Nice=10

@@ -192,6 +192,12 @@ def validate_config(config: dict) -> None:
     _require(config, "lessons", "max_active", int, 0, 15)
     _require(config, "lessons", "min_samples", int, 30)
     _require(config, "lessons", "min_distinct_dates", int, 10)
+    _require(config, "lessons", "max_shift", float, 0.01, 0.25)
+    _require(config, "lessons", "max_proposals", int, 0, 5)
+    _require(config, "lessons", "review_min_resolved", int, 0)
+    _require(config, "calibration", "min_samples", int, 30)
+    _require(config, "calibration", "min_dates", int, 10)
+    _require(config, "calibration", "pseudo_count", float, 1, 1000)
 
 
 def load_settings(root: Path = PROJECT_ROOT, environ: dict[str, str] | None = None) -> Settings:
