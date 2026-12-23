@@ -3,30 +3,134 @@ from __future__ import annotations
 
 import argparse
 import sys
+from datetime import timedelta
 
-from . import db
+from . import db, orders
+from .alpaca import AlpacaClient, AlpacaError, OrdersBlocked, make_client_order_id
 from .config import ConfigError, load_settings, stop_file_present
 from .lock import AlreadyRunning, run_lock
 from .log import setup_logging
+from .timeutil import to_new_york, utc_now
+
+MANUAL_ORDER_MAX_USD = 5.0   # hand-made test orders stay tiny
 
 
-def cmd_check(settings, log) -> int:
+def make_client(settings) -> AlpacaClient:
+    return AlpacaClient(settings.secret("ALPACA_API_KEY_ID"), settings.secret("ALPACA_API_SECRET_KEY"),
+                        stop_check=lambda: stop_file_present(settings.root))
+
+
+def cmd_check(settings, log, args) -> int:
     """Load settings, run the guards, open the database. Sends nothing anywhere."""
-    with run_lock(settings.path("data/agent.lock")):
-        conn = db.connect(settings.db_path)
-        log.info("config ok, model=%s", settings.config["claude"]["model"])
-        log.info("database %s at schema version %d", settings.db_path, db.schema_version(conn))
-        for name, present in settings.secret_status().items():
-            log.info("secret %-24s %s", name, "set" if present else "MISSING")
-        log.info("STOP file: %s", "PRESENT, orders blocked" if stop_file_present(settings.root) else "absent")
-        conn.close()
+    conn = db.connect(settings.db_path)
+    log.info("config ok, model=%s", settings.config["claude"]["model"])
+    log.info("database %s at schema version %d", settings.db_path, db.schema_version(conn))
+    for name, present in settings.secret_status().items():
+        log.info("secret %-24s %s", name, "set" if present else "MISSING")
+    log.info("STOP file: %s", "PRESENT, orders blocked" if stop_file_present(settings.root) else "absent")
+    conn.close()
     return 0
+
+
+def cmd_account(settings, log, args) -> int:
+    """Read-only overview of the paper account, market clock and the next sessions."""
+    client = make_client(settings)
+    acct = client.get_account()
+    log.info("account status=%s cash=%s equity=%s buying_power=%s multiplier=%s",
+             acct["status"], acct["cash"], acct["equity"], acct["buying_power"], acct.get("multiplier"))
+    log.info("blocks: trading_blocked=%s account_blocked=%s trade_suspended_by_user=%s",
+             acct.get("trading_blocked"), acct.get("account_blocked"), acct.get("trade_suspended_by_user"))
+    clock = client.get_clock()
+    log.info("market open=%s next_open=%s next_close=%s", clock["is_open"], clock["next_open"], clock["next_close"])
+    today = to_new_york(utc_now()).date()
+    for day in client.get_calendar(today, today + timedelta(days=7)):
+        log.info("session %s  %s -> %s", day["date"], day.get("core_start"), day.get("core_end"))
+    for pos in client.list_positions():
+        log.info("position %s qty=%s value=%s pl=%s", pos["symbol"], pos["qty"], pos["market_value"],
+                 pos["unrealized_pl"])
+    return 0
+
+
+def cmd_order(settings, log, args) -> int:
+    """One hand-made market order, for testing. Use --dry-run first."""
+    symbol, side, notional = args.symbol.upper(), args.side, round(args.notional, 2)
+    if not (settings.config["risk"]["min_order_usd"] <= notional <= MANUAL_ORDER_MAX_USD):
+        log.error("manual orders must be between $%.2f and $%.2f", settings.config["risk"]["min_order_usd"],
+                  MANUAL_ORDER_MAX_USD)
+        return 1
+    if stop_file_present(settings.root):
+        log.error("STOP file present: no new orders")
+        return 1
+
+    client = make_client(settings)
+    asset = client.get_asset(symbol)
+    if asset["status"] != "active" or not asset["tradable"] or not asset["fractionable"]:
+        log.error("%s is not active, tradable and fractionable: %s", symbol,
+                  {k: asset[k] for k in ("status", "tradable", "fractionable")})
+        return 1
+    acct = client.get_account()
+    if acct.get("trading_blocked") or acct.get("account_blocked") or acct.get("trade_suspended_by_user"):
+        log.error("account blocks trading")
+        return 1
+    if side == "buy" and float(acct["cash"]) < notional:
+        log.error("not enough cash: %s < %.2f", acct["cash"], notional)
+        return 1
+    trade = client.get_latest_trades([symbol]).get(symbol, {})
+    clock = client.get_clock()
+    trade_date = to_new_york(utc_now()).date().isoformat()
+    cid = make_client_order_id(trade_date, "manual", symbol, side)
+
+    log.info("plan: %s $%.2f of %s, market/day, client_order_id=%s", side, notional, symbol, cid)
+    log.info("last IEX trade %s at %s; market open now: %s (closed -> queued for next open %s)",
+             trade.get("p"), trade.get("t"), clock["is_open"], clock["next_open"])
+    if args.dry_run:
+        log.info("dry run: nothing sent")
+        return 0
+
+    conn = db.connect(settings.db_path)
+    if not orders.record_planned(conn, client_order_id=cid, trade_date=trade_date, portfolio="manual",
+                                 symbol=symbol, side=side, notional=notional, reason="manual test order"):
+        log.info("order %s already recorded today; checking Alpaca instead of resending", cid)
+    try:
+        order = client.submit_order(symbol=symbol, side=side, notional=notional, client_order_id=cid)
+    except (AlpacaError, OrdersBlocked) as e:
+        orders.record_error(conn, cid, str(e))
+        log.error("order failed: %s", e)
+        return 1
+    orders.record_alpaca_order(conn, order)
+    log.info("sent: alpaca id=%s status=%s", order["id"], order["status"])
+    return 0
+
+
+def cmd_order_status(settings, log, args) -> int:
+    """Refresh one order from Alpaca and store its status and fill."""
+    client = make_client(settings)
+    order = client.get_order_by_client_id(args.client_order_id)
+    if order is None:
+        log.error("Alpaca has no order %s", args.client_order_id)
+        return 1
+    conn = db.connect(settings.db_path)
+    orders.record_alpaca_order(conn, order)
+    log.info("%s: status=%s filled_qty=%s avg_price=%s filled_at=%s", args.client_order_id, order["status"],
+             order.get("filled_qty"), order.get("filled_avg_price"), order.get("filled_at"))
+    return 0
+
+
+COMMANDS = {"check": cmd_check, "account": cmd_account, "order": cmd_order, "order-status": cmd_order_status}
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="agent", description="Paper-trading research agent")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("check", help="validate config, guards and database")
+    sub.add_parser("account", help="show paper account, clock and calendar (read-only)")
+    p = sub.add_parser("order", help="send one small manual paper order")
+    p.add_argument("symbol")
+    p.add_argument("--side", choices=["buy", "sell"], default="buy")
+    p.add_argument("--notional", type=float, required=True, help="US dollars")
+    p.add_argument("--dry-run", action="store_true", help="check everything, send nothing")
+    p = sub.add_parser("order-status", help="refresh an order from Alpaca")
+    p.add_argument("client_order_id")
     args = parser.parse_args(argv)
 
     try:
@@ -37,12 +141,14 @@ def main(argv: list[str] | None = None) -> int:
     log = setup_logging(settings.log_dir, list(settings.secrets.values()))
 
     try:
-        if args.command == "check":
-            return cmd_check(settings, log)
+        with run_lock(settings.path("data/agent.lock")):
+            return COMMANDS[args.command](settings, log, args)
     except AlreadyRunning as e:
         log.warning("%s; exiting", e)
         return 3
-    return 1
+    except (AlpacaError, ConfigError) as e:
+        log.error("%s", e)
+        return 1
 
 
 if __name__ == "__main__":

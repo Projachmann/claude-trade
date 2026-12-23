@@ -133,6 +133,30 @@ MIGRATIONS: list[str] = [
     CREATE INDEX prediction_outcomes_pid ON prediction_outcomes (prediction_id);
     """
     + "".join(_append_only_triggers(t) for t in APPEND_ONLY_TABLES),
+
+    # 2: orders sent to Alpaca (mutable: status changes as Alpaca reports fills)
+    """
+    CREATE TABLE orders (
+        client_order_id  TEXT PRIMARY KEY,      -- date-portfolio-symbol-side, makes reruns safe
+        created_at       TEXT NOT NULL,
+        trade_date       TEXT NOT NULL,
+        portfolio        TEXT NOT NULL,         -- 'D' for the agent, 'manual' for hand-made test orders
+        symbol           TEXT NOT NULL,
+        side             TEXT NOT NULL CHECK (side IN ('buy', 'sell')),
+        notional         REAL CHECK (notional > 0),
+        qty              REAL CHECK (qty > 0),
+        reason           TEXT,
+        status           TEXT NOT NULL,         -- 'planned', 'error', or Alpaca's order status
+        alpaca_order_id  TEXT,
+        filled_qty       REAL,
+        filled_avg_price REAL,
+        filled_at        TEXT,
+        updated_at       TEXT NOT NULL,
+        error            TEXT,
+        CHECK ((notional IS NULL) <> (qty IS NULL))
+    );
+    CREATE INDEX orders_date ON orders (trade_date, portfolio);
+    """,
 ]
 
 
