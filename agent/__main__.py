@@ -6,7 +6,7 @@ import sys
 import time
 from datetime import timedelta
 
-from . import analyst, db, market, orders, predictions, scoring, screener
+from . import analyst, db, market, orders, portfolios, predictions, scoring, screener, trader
 from .alpaca import AlpacaClient, AlpacaError, OrdersBlocked, make_client_order_id
 from .config import ConfigError, load_settings, stop_file_present
 from .lock import AlreadyRunning, run_lock
@@ -54,8 +54,12 @@ def cmd_account(settings, log, args) -> int:
 
 def cmd_order(settings, log, args) -> int:
     """One hand-made market order, for testing. Use --dry-run first."""
-    symbol, side, notional = args.symbol.upper(), args.side, round(args.notional, 2)
-    if not (settings.config["risk"]["min_order_usd"] <= notional <= MANUAL_ORDER_MAX_USD):
+    symbol, side = args.symbol.upper(), args.side
+    if args.all == (args.notional is not None) or (args.all and side != "sell"):
+        log.error("give --notional for a buy or sell, or --all to sell a whole position")
+        return 1
+    notional = round(args.notional, 2) if args.notional is not None else None
+    if notional is not None and not (settings.config["risk"]["min_order_usd"] <= notional <= MANUAL_ORDER_MAX_USD):
         log.error("manual orders must be between $%.2f and $%.2f", settings.config["risk"]["min_order_usd"],
                   MANUAL_ORDER_MAX_USD)
         return 1
@@ -73,6 +77,13 @@ def cmd_order(settings, log, args) -> int:
     if acct.get("trading_blocked") or acct.get("account_blocked") or acct.get("trade_suspended_by_user"):
         log.error("account blocks trading")
         return 1
+    qty = None
+    if args.all:
+        held = {p["symbol"]: float(p["qty"]) for p in client.list_positions()}
+        qty = held.get(symbol)
+        if not qty:
+            log.error("no %s position to sell", symbol)
+            return 1
     if side == "buy" and float(acct["cash"]) < notional:
         log.error("not enough cash: %s < %.2f", acct["cash"], notional)
         return 1
@@ -81,7 +92,8 @@ def cmd_order(settings, log, args) -> int:
     trade_date = to_new_york(utc_now()).date().isoformat()
     cid = make_client_order_id(trade_date, "manual", symbol, side)
 
-    log.info("plan: %s $%.2f of %s, market/day, client_order_id=%s", side, notional, symbol, cid)
+    log.info("plan: %s %s of %s, market/day, client_order_id=%s", side,
+             f"${notional:.2f}" if notional is not None else f"all {qty:g} shares", symbol, cid)
     log.info("last IEX trade %s at %s", trade.get("p"), trade.get("t"))
     if clock["is_open"]:
         log.info("market is open: the order fills now")
@@ -93,11 +105,12 @@ def cmd_order(settings, log, args) -> int:
 
     conn = db.connect(settings.db_path)
     is_new = orders.record_planned(conn, client_order_id=cid, trade_date=trade_date, portfolio="manual",
-                                   symbol=symbol, side=side, notional=notional, reason="manual test order")
+                                   symbol=symbol, side=side, notional=notional, qty=qty,
+                                   reason="manual test order")
     if not is_new:
         log.info("order %s already recorded today; checking Alpaca instead of resending", cid)
     try:
-        order = client.submit_order(symbol=symbol, side=side, notional=notional, client_order_id=cid)
+        order = client.submit_order(symbol=symbol, side=side, notional=notional, qty=qty, client_order_id=cid)
     except (AlpacaError, OrdersBlocked) as e:
         orders.record_error(conn, cid, str(e))
         log.error("order failed: %s", e)
@@ -126,8 +139,8 @@ def cmd_screen(settings, log, args) -> int:
     client = make_client(settings)
     session = market.recent_complete_session(client, utc_now())
     # Holdings: the real paper account for now; the simulated portfolios join in step 6.
-    holdings = [p["symbol"] for p in client.list_positions()]
     conn = db.connect(settings.db_path)
+    holdings = agent_holdings(client, conn)
     started = time.monotonic()
     screen_id = screener.run_screen(client, conn, settings.config, session, holdings)
     row = conn.execute("SELECT * FROM screens WHERE id = ?", (screen_id,)).fetchone()
@@ -194,7 +207,7 @@ def cmd_analyze(settings, log, args) -> int:
     conn = db.connect(settings.db_path)
     started = utc_now()
     session = market.recent_complete_session(client, started)
-    holdings = [p["symbol"] for p in client.list_positions()]
+    holdings = agent_holdings(client, conn)
     screen_id = screener.run_screen(client, conn, cfg, session, holdings)
     # SPY is the benchmark: never asked about (it cannot beat itself).
     candidates = [c for c in screener.candidates(conn, screen_id) if c["symbol"] != predictions.BENCHMARK]
@@ -242,9 +255,130 @@ def cmd_analyze(settings, log, args) -> int:
     return 0
 
 
+def agent_holdings(client, conn) -> list[str]:
+    """Symbols Claude must re-examine: real Alpaca positions plus simulated C and D holdings."""
+    return sorted({p["symbol"] for p in client.list_positions()} | portfolios.all_holdings(conn))
+
+
+def todays_predictions(conn, as_of: str) -> dict:
+    """(symbol, horizon) -> prediction row from the latest saved, successful Claude run for `as_of`."""
+    run = conn.execute("""SELECT MAX(r.id) FROM claude_runs r WHERE r.trading_date = ? AND r.status = 'ok'
+                          AND EXISTS (SELECT 1 FROM predictions p WHERE p.claude_run_id = r.id)""", (as_of,)).fetchone()[0]
+    if run is None:
+        return {}
+    return {(r["symbol"], r["horizon"]): r for r in
+            conn.execute("SELECT * FROM predictions WHERE claude_run_id = ?", (run,))}
+
+
+def cmd_plan(settings, log, args) -> int:
+    """After the close: value the portfolios and plan the next session's trades (A, B, C, D)."""
+    cfg = settings.config
+    client = make_client(settings)
+    conn = db.connect(settings.db_path)
+    now = utc_now()
+    session = market.recent_complete_session(client, now)
+    as_of = session.date.isoformat()
+    screen = screener.existing_screen(conn, session.date)
+    if screen is None:
+        log.error("no screen for %s yet: run `analyze` first", as_of)
+        return 1
+    sessions = market.sessions_between(client, session.date, session.date + timedelta(days=500))
+    trade_session = next(s for s in sessions if s.date > session.date)
+
+    if not args.dry_run:
+        started = portfolios.start(conn, trade_session.date.isoformat(), cfg["general"]["start_balance"])
+        if started:
+            log.warning("measurement period starts: portfolios %s opened with $%.2f each for %s",
+                        ", ".join(started), cfg["general"]["start_balance"], trade_session.date)
+        held = sorted({s for p in portfolios.PORTFOLIOS for s in portfolios.positions(conn, p)})
+        if held:
+            first = conn.execute("SELECT MIN(entry_date) FROM position_meta").fetchone()[0] or as_of
+            notes = portfolios.apply_corporate_actions(conn, client.get_corporate_actions(held, first, as_of), as_of)
+            for n in notes:
+                log.info("corporate action applied: %s", n)
+        values = portfolios.snapshot(conn, as_of)
+        log.info("equity at the %s close: %s", as_of, ", ".join(f"{p} ${v:.2f}" for p, v in values.items()))
+    elif not portfolios.is_started(conn, "D"):
+        log.info("dry run: portfolios not started yet; planning as if each had $%.2f", cfg["general"]["start_balance"])
+        portfolios.start(conn, trade_session.date.isoformat(), cfg["general"]["start_balance"], commit=False)
+
+    preds = todays_predictions(conn, as_of)
+    if not preds:
+        log.warning("no saved Claude predictions for %s: C and D only sell expired positions today", as_of)
+    top5 = [c["symbol"] for c in screener.candidates(conn, screen["id"])
+            if c["candidate_group"] == "screener" and c["rank"] and c["rank"] <= portfolios.B_TOP]
+    inputs = portfolios.DayInputs(as_of=as_of, trade_session=trade_session, sessions=sessions, top5=top5,
+                                  predictions=preds)
+    plans = portfolios.plan_day(conn, inputs, cfg)
+
+    print(f"\nPlans for {trade_session.date} ({'DRY RUN, nothing saved' if args.dry_run else 'saved'}):")
+    for p in plans:
+        amount = f"${p.notional:.2f}" if p.notional else "all"
+        print(f"  {p.portfolio} {p.side:4} {p.symbol:6} {amount:>8}  {p.reason}")
+    if not plans:
+        print("  nothing to do (doing nothing is a valid result)")
+    for portfolio, sym, why in inputs.skipped:
+        print(f"  {portfolio} skip {sym:6} {why}")
+    if args.dry_run:
+        conn.rollback()
+        return 0
+    added = portfolios.save_plans(conn, plans, trade_session.date.isoformat())
+    log.info("saved %d new planned trades for %s", added, trade_session.date)
+    return 0
+
+
+def cmd_execute(settings, log, args) -> int:
+    """In the session, after the open delay: check prices, fill A-D in the simulation, send D to Alpaca."""
+    cfg = settings.config
+    client = make_client(settings)
+    conn = db.connect(settings.db_path)
+    now = utc_now()
+    today = to_new_york(now).date()
+    sessions = market.sessions_between(client, today - timedelta(days=10), today + timedelta(days=500))
+    session = next((s for s in sessions if s.date == today), None)
+    if session is None or not (session.open + timedelta(minutes=cfg["risk"]["order_delay_minutes"]) <= now
+                               < session.close - timedelta(minutes=5)):
+        log.error("not inside today's trading window (open + %d min until 5 min before the close)",
+                  cfg["risk"]["order_delay_minutes"])
+        return 1
+    as_of = max(s.date for s in sessions if s.date < today).isoformat()
+    report = trader.execute(conn, client, cfg, settings.root, session, as_of, sessions, now, dry_run=args.dry_run)
+    title = "DRY RUN (nothing filled or sent)" if args.dry_run else "Executed"
+    print(f"\n{title} for {today}:")
+    for line in report.sim_filled:
+        print(f"  sim  ok    {line}")
+    for line in report.sim_skipped:
+        print(f"  sim  skip  {line}")
+    for line in report.real_sent:
+        print(f"  real sent  {line}")
+    for line in report.real_skipped:
+        print(f"  real skip  {line}")
+    for c in report.closed:
+        print(f"  closed D {c['symbol']}: {c['return']:+.2%} ({c['reason']})")
+    for line in report.problems:
+        log.error("problem: %s", line)
+    return 1 if report.problems else 0
+
+
+def cmd_portfolios(settings, log, args) -> int:
+    conn = db.connect(settings.db_path)
+    print(f"\n{'pf':3} {'equity':>9} {'cash':>9} {'return':>8} {'drawdown':>9} {'max dd':>8}  positions")
+    for p in portfolios.PORTFOLIOS:
+        if not portfolios.is_started(conn, p):
+            print(f"{p:3}  (not started)")
+            continue
+        row = conn.execute("SELECT * FROM portfolio_values WHERE portfolio = ? ORDER BY date DESC LIMIT 1", (p,)).fetchone()
+        eq = row["equity"] if row else settings.config["general"]["start_balance"]
+        cur, worst = portfolios.drawdown(conn, p)
+        held = ", ".join(f"{s} {q:.4g}" for s, q in portfolios.positions(conn, p).items()) or "-"
+        print(f"{p:3} {eq:>9.2f} {portfolios.cash(conn, p):>9.2f} "
+              f"{eq / settings.config['general']['start_balance'] - 1:>+8.2%} {cur:>+9.2%} {worst:>+8.2%}  {held}")
+    return 0
+
+
 COMMANDS = {"check": cmd_check, "account": cmd_account, "order": cmd_order, "order-status": cmd_order_status,
             "screen": cmd_screen, "resolve": cmd_resolve, "scores": cmd_scores,
-            "analyze": cmd_analyze}
+            "analyze": cmd_analyze, "plan": cmd_plan, "execute": cmd_execute, "portfolios": cmd_portfolios}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -258,10 +392,16 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("analyze", help="ask Claude for today's predictions (never places orders)")
     p.add_argument("--no-save", action="store_true", help="show the predictions but do not store them")
     p.add_argument("--show-prompt", action="store_true", help="print the prompt and stop (no Claude call)")
+    p = sub.add_parser("plan", help="after the close: value portfolios A-D and plan the next session")
+    p.add_argument("--dry-run", action="store_true", help="show the plan, save nothing")
+    p = sub.add_parser("execute", help="in the session: fill A-D (simulated) and send D to Alpaca")
+    p.add_argument("--dry-run", action="store_true", help="check prices and show what would happen; send nothing")
+    sub.add_parser("portfolios", help="show A-D: equity, cash, drawdown, positions")
     p = sub.add_parser("order", help="send one small manual paper order")
     p.add_argument("symbol")
     p.add_argument("--side", choices=["buy", "sell"], default="buy")
-    p.add_argument("--notional", type=float, required=True, help="US dollars")
+    p.add_argument("--notional", type=float, help="US dollars")
+    p.add_argument("--all", action="store_true", help="sell the whole position")
     p.add_argument("--dry-run", action="store_true", help="check everything, send nothing")
     p = sub.add_parser("order-status", help="refresh an order from Alpaca")
     p.add_argument("client_order_id")

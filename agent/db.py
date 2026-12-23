@@ -185,6 +185,71 @@ MIGRATIONS: list[str] = [
         PRIMARY KEY (screen_id, symbol)
     );
     """,
+
+    # 4: comparison portfolios A-D (simulated) and their planned trades
+    """
+    CREATE TABLE planned_trades (
+        id            INTEGER PRIMARY KEY,
+        created_at    TEXT NOT NULL,
+        trade_date    TEXT NOT NULL,            -- the session in which it should execute
+        portfolio     TEXT NOT NULL CHECK (portfolio IN ('A', 'B', 'C', 'D')),
+        symbol        TEXT NOT NULL,
+        side          TEXT NOT NULL CHECK (side IN ('buy', 'sell')),
+        notional      REAL CHECK (notional > 0),     -- buys: dollars to spend before costs
+        horizon       TEXT,                          -- buys: the horizon that justified it
+        prediction_id INTEGER REFERENCES predictions (id),
+        prob          REAL,
+        edge          REAL,
+        reason        TEXT NOT NULL,
+        status        TEXT NOT NULL DEFAULT 'planned' CHECK (status IN ('planned', 'filled', 'skipped')),
+        fill_price    REAL,
+        fill_qty      REAL,
+        cost          REAL,
+        executed_at   TEXT,
+        skip_reason   TEXT,
+        UNIQUE (trade_date, portfolio, symbol, side)
+    );
+
+    -- Every movement of cash or shares in a simulated portfolio. Cash and positions are sums.
+    CREATE TABLE ledger (
+        id               INTEGER PRIMARY KEY,
+        created_at       TEXT NOT NULL,
+        trade_date       TEXT NOT NULL,
+        portfolio        TEXT NOT NULL CHECK (portfolio IN ('A', 'B', 'C', 'D')),
+        kind             TEXT NOT NULL CHECK (kind IN ('deposit', 'buy', 'sell', 'dividend', 'split', 'merger')),
+        symbol           TEXT,
+        qty              REAL NOT NULL DEFAULT 0,   -- change in shares
+        price            REAL,
+        cash             REAL NOT NULL,             -- change in cash, costs included
+        cost             REAL NOT NULL DEFAULT 0,
+        planned_trade_id INTEGER UNIQUE REFERENCES planned_trades (id),
+        action_id        TEXT,                      -- corporate action applied (splits, dividends, mergers)
+        note             TEXT,
+        UNIQUE (portfolio, action_id)
+    );
+    CREATE INDEX ledger_portfolio ON ledger (portfolio, symbol);
+
+    -- Why, and until when, each simulated position is held.
+    CREATE TABLE position_meta (
+        portfolio     TEXT NOT NULL,
+        symbol        TEXT NOT NULL,
+        entry_date    TEXT NOT NULL,
+        horizon       TEXT NOT NULL,
+        exit_due      TEXT NOT NULL,
+        prediction_id INTEGER,
+        PRIMARY KEY (portfolio, symbol)
+    );
+
+    CREATE TABLE portfolio_values (
+        portfolio       TEXT NOT NULL,
+        date            TEXT NOT NULL,
+        cash            REAL NOT NULL,
+        positions_value REAL NOT NULL,
+        equity          REAL NOT NULL,
+        PRIMARY KEY (portfolio, date)
+    );
+    """
+    + _append_only_triggers("ledger"),
 ]
 
 
