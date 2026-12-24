@@ -25,7 +25,8 @@ Make one now with `.venv/bin/python -m agent backup`. To restore one, stop the t
 
 `.env` (keys and tokens) is not in the backup.
 
-Alerts: when a job fails, `claude-trade-alert@.service` sends a phone notification (`failure_alert.py`).
+Alerts: every evening run (Mon-Fri) ends with a short summary, even when nothing happened (`agent/notify.py`).
+When a job fails, `claude-trade-alert@.service` sends a phone notification (`failure_alert.py`).
 Test it with `sudo systemctl start claude-trade-alert@test.service`. If the Pi itself is off, nothing is sent.
 
 USB stick: label `usb-storage`, opened at `/mnt/usb` for all projects, one folder per project. The same stick is

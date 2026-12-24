@@ -412,6 +412,11 @@ def cmd_daily(settings, log, args) -> int:
     plan_args = argparse.Namespace(dry_run=False)
     if cmd_plan(settings, log, plan_args) != 0:
         status = 1
+    try:
+        notify.daily_summary(db.connect(settings.db_path), settings.secrets.get("NTFY_TOPIC", ""),
+                             to_new_york(utc_now()).date(), ok=status == 0)
+    except Exception as e:      # a summary must never make a good run fail
+        log.exception("evening summary not sent: %s", e)
     return status
 
 
