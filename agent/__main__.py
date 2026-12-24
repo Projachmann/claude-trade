@@ -168,7 +168,7 @@ def resolve_all(client, conn, now) -> tuple[int, int]:
         return 0, 0
     start = to_new_york(parse_utc_iso(oldest)).date() - timedelta(days=7)
     sessions = market.sessions_between(client, start, to_new_york(now).date() + timedelta(days=7))
-    prices = scoring.Prices(client)
+    prices = scoring.Prices(client, now)
     return (scoring.record_references(conn, prices, sessions, now),
             scoring.resolve_due(conn, prices, sessions, now))
 

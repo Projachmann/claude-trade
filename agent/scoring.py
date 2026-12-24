@@ -28,6 +28,7 @@ from . import predictions as preds
 from .alpaca import AlpacaError
 from .market import SIP_DELAY, Session, bar_date
 from .screener import percentile_ranks
+from .timeutil import to_new_york
 
 log = logging.getLogger(__name__)
 
@@ -40,11 +41,16 @@ APPROX = "approximate: raw prices, dividends ignored"
 class Prices:
     """Thin wrapper over the Alpaca client for the few price questions scoring asks."""
 
-    def __init__(self, client):
+    def __init__(self, client, now: datetime):
         self.client = client
+        self.latest = now - SIP_DELAY     # the free plan refuses any request that ends later than this
+
+    def _end(self, day: date) -> date | datetime:
+        """The end of a price request: `day`, or the newest moment the free plan allows if that is earlier."""
+        return day if day < to_new_york(self.latest).date() else self.latest
 
     def opens(self, symbols: set[str], day: date, adjustment: str) -> dict[str, float]:
-        bars = self.client.get_bars(sorted(symbols), day, day + timedelta(days=1), adjustment=adjustment)
+        bars = self.client.get_bars(sorted(symbols), day, self._end(day + timedelta(days=1)), adjustment=adjustment)
         out = {}
         for sym, rows in bars.items():
             for b in rows:
@@ -53,7 +59,7 @@ class Prices:
         return out
 
     def last_close_before(self, symbol: str, day: date) -> tuple[date, float] | None:
-        rows = self.client.get_bars([symbol], day - timedelta(days=60), day, adjustment="raw").get(symbol, [])
+        rows = self.client.get_bars([symbol], day - timedelta(days=60), self._end(day), adjustment="raw").get(symbol, [])
         return (bar_date(rows[-1]), float(rows[-1]["c"])) if rows else None
 
     def corporate_actions(self, symbol: str, start: date, end: date) -> dict[str, list]:

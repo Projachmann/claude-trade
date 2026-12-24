@@ -388,3 +388,32 @@ def test_samples_are_stored_and_append_only(conn):
     assert [r[0] for r in conn.execute("SELECT prob FROM prediction_samples ORDER BY claude_run_id")] == [0.4, 0.5]
     with pytest.raises(sqlite3.IntegrityError, match="append-only"):
         conn.execute("DELETE FROM prediction_samples")
+
+
+# --- the real price wrapper: the free plan refuses requests that end less than 15 minutes ago ---------
+
+class RecordingClient:
+    def __init__(self):
+        self.ends = []
+
+    def get_bars(self, symbols, start, end, *, adjustment):
+        self.ends.append(end)
+        return {}
+
+
+def test_price_requests_never_end_in_the_last_15_minutes():
+    """2026-12-24: the evening job asked for prices up to the next day and Alpaca answered 403."""
+    now = datetime(2026, 12, 24, 21, 20, tzinfo=timezone.utc)
+    client = RecordingClient()
+    prices = scoring.Prices(client, now)
+    prices.opens({"SPY"}, date(2026, 12, 24), adjustment="raw")
+    prices.last_close_before("SPY", date(2026, 12, 24))
+    assert client.ends == [now - timedelta(minutes=16)] * 2
+
+
+def test_price_requests_for_older_days_keep_their_end_date():
+    client = RecordingClient()
+    prices = scoring.Prices(client, datetime(2026, 12, 28, 21, 20, tzinfo=timezone.utc))
+    prices.opens({"SPY"}, date(2026, 12, 24), adjustment="raw")
+    prices.last_close_before("SPY", date(2026, 12, 24))
+    assert client.ends == [date(2026, 12, 25), date(2026, 12, 24)]
